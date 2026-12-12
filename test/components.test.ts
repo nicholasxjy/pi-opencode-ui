@@ -3,12 +3,14 @@ import { describe, it } from "node:test";
 import {
 	AssistantMessageComponent,
 	BashExecutionComponent,
+	createCodemodeExtension,
 	type ExtensionAPI,
 	type ExtensionContext,
 	getMarkdownTheme,
 	initTheme,
 	type Theme,
 	ToolExecutionComponent,
+	type ToolRenderers,
 	UserMessageComponent,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -17,6 +19,7 @@ import {
 	Container,
 	type Terminal,
 	TuiMainScreen,
+	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { OpenCodeEditor } from "../src/editor.ts";
 import { OpenCodeFooter } from "../src/footer.ts";
@@ -299,6 +302,76 @@ describe("Components, interactions, and lifecycle restoration", () => {
 		const rendered = execComp.render(80).map(stripAnsi).join("\n");
 		const cmdOccurrences = rendered.split("$ echo hello-once").length - 1;
 		assert.equal(cmdOccurrences, 1, `Expected command once in ToolExecutionComponent, got:\n${rendered}`);
+	});
+
+	it("frames Pi's codemode script, nested calls and output in one expandable tool card", async () => {
+		let native: ToolRenderers | undefined;
+		await createCodemodeExtension()({
+			registerTool: (tool: ToolRenderers) => { native = tool; },
+			on: () => {},
+		} as unknown as ExtensionAPI);
+		assert.ok(native);
+		const renderer = resolveToolRenderer("codemode", () => native, () => darkTheme, () => {})!;
+		const exec = new ToolExecutionComponent(
+			"codemode", "tc-code", { code: "return await tools.read({ path: 'a.ts' })" }, {},
+			renderer, new TuiMainScreen(new DummyTerminal()), "/tmp",
+		);
+		exec.markExecutionStarted();
+		const call = { id: "tc-code/1", name: "read", args: '{"path":"a.ts"}' };
+		exec.updateResult({
+			content: [],
+			details: { calls: [{ ...call, status: "running" }] },
+			isError: false,
+		}, true);
+		const pending = exec.render(80);
+		exec.updateResult({
+			content: [
+				{ type: "text", text: "Script completed\nWall time 0.1 seconds\nOutput:\n" },
+				{ type: "text", text: Array.from({ length: 12 }, (_, i) => `output-${i}`).join("\n") },
+			],
+			details: { calls: [{ ...call, status: "ok" }] },
+			isError: false,
+			durationMs: 100,
+		});
+		const lines = exec.render(80);
+		assert.ok(lines.slice(1).every((line) => stripAnsi(line).startsWith("  ┃") && visibleWidth(line) === 80));
+		assert.match(pending.map(stripAnsi).join("\n"), /… read/);
+		assert.notEqual(pending[1], lines[1], "Running and completed rails should differ");
+		const collapsed = lines.map(stripAnsi).join("\n");
+		assert.match(collapsed, /┃  # Codemode/);
+		assert.equal(collapsed.split("return await tools.read").length - 1, 1);
+		assert.match(collapsed, /✓ read/);
+		assert.match(collapsed, /output-0/);
+		assert.doesNotMatch(collapsed, /Script completed|output-11/);
+		assert.match(collapsed, /to expand/);
+		exec.setExpanded(true);
+		const narrow = exec.render(36);
+		assert.ok(narrow.slice(1).every((line) => stripAnsi(line).startsWith(" ┃") && visibleWidth(line) === 36));
+		assert.match(narrow.map(stripAnsi).join("\n"), /output-11/);
+		exec.updateResult({ content: [{ type: "text", text: "Script error" }], isError: true });
+		const failed = exec.render(80);
+		assert.notEqual(failed[1], lines[1], "Failed and completed rails should differ");
+		assert.match(failed.map(stripAnsi).join("\n"), /Script error/);
+	});
+
+	it("keeps the codemode card when replaying a call without a registered renderer", () => {
+		const renderer = resolveToolRenderer("codemode", () => undefined, () => lightTheme, () => {})!;
+		const exec = new ToolExecutionComponent(
+			"codemode", "tc-replay", { code: "return 42" }, {},
+			renderer, new TuiMainScreen(new DummyTerminal()), "/tmp",
+		);
+		exec.updateResult({
+			content: [
+				{ type: "text", text: "Script completed\nWall time 0.1 seconds\nOutput:\n" },
+				{ type: "text", text: "42" },
+			],
+			isError: false,
+		});
+		const text = exec.render(80).map(stripAnsi).join("\n");
+		assert.match(text, /┃  # Codemode/);
+		assert.match(text, /┃  return 42/);
+		assert.match(text, /┃  42/);
+		assert.doesNotMatch(text, /Script completed/);
 	});
 
 	it("StreamDecoratorController decorates User, Assistant, and BashExecutionComponent idempotently and restores on dispose", () => {

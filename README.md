@@ -10,7 +10,7 @@ OpenCode v2-style interactive UI, dual dark/light themes, and high-performance s
 - **Output Stream & Tool Cards (`src/stream-decorator.ts`, `src/tools.ts`, `src/entry-footer.ts`)**:
   - `UserMessage`: Outer 2-col framing + left `┃` accent bar + `bgPanel` tinted block with `OSC 133` marker & `WeakMap` array-identity caching.
   - `AssistantMessage`: Aligned content column (col 5) + collapsed `+ Thought: <summary> · <duration>` header + turn footer (`Agent · Model · Duration`).
-  - `InlineTool` (`read`, `grep`, `find`, `ls`, `web_fetch`, `web_search`) & `BlockTool` (`bash` with 10-line tail collapse, `write` with 24-line syntax preview, `edit` with line-numbered `PatchDiff` & colored gutters, plus `!`/`!!` `BashExecutionComponent` framing) with 30fps coalesced streaming frames.
+  - `InlineTool` (`read`, `grep`, `find`, `ls`, `web_fetch`, `web_search`) & `BlockTool` (`bash` with 10-line tail collapse, `codemode` with highlighted scripts and nested call status, `write` with 24-line syntax preview, `edit` with line-numbered `PatchDiff` & colored gutters, plus `!`/`!!` `BashExecutionComponent` framing) with 30fps coalesced streaming frames.
 - **Dark / Light Themes (`themes/opencode-dark.json`, `themes/opencode-light.json`)**: WCAG-calibrated OpenCode v2 palettes that follow terminal appearance automatically and support runtime switching via `/opencode-theme [auto|dark|light]`.
 
 ## Usage

@@ -79,6 +79,8 @@ interface ToolUiState {
 	result?: ToolResultPayload;
 	cwd?: string;
 	callComponent?: CachedToolComponent;
+	codemodeCall?: Component;
+	codemodeResult?: Component;
 	expanded: boolean;
 	isPartial: boolean;
 	isError: boolean;
@@ -128,6 +130,14 @@ function extractText(result?: ToolResultPayload): string {
 		.map((c) => c.text ?? "")
 		.join("\n")
 		.trim();
+}
+
+function extractCodemodeOutput(result: ToolResultPayload): string {
+	const first = result.content[0];
+	if (first?.type === "text" && /^Script (completed|failed)\nWall time [\d.]+ seconds\nOutput:\n$/.test(first.text ?? "")) {
+		return extractText({ content: result.content.slice(1) });
+	}
+	return extractText(result);
 }
 
 export function formatToolPath(rawPath: string, cwd?: string): string {
@@ -213,18 +223,22 @@ function renderInlineLines(
 	return out;
 }
 
+function blockContentWidth(width: number): number {
+	const padX = width < 44 ? 1 : 2;
+	return Math.max(1, width - outerMargin(width) * 2 - 1 - padX * 2);
+}
+
 function renderBlockLines(
 	width: number,
 	theme: Theme,
-	header: string,
-	bodyLines: string[],
+	header: string | undefined,
+	bodyLines: readonly string[],
 	opts: {
 		running: boolean;
 		isError: boolean;
 		expanded: boolean;
 		collapseMode?: "head" | "tail";
 		previewLimit?: number;
-		skipHeaderGap?: boolean;
 	},
 ): readonly string[] {
 	const extra = opencodeExtra(theme);
@@ -241,11 +255,16 @@ function renderBlockLines(
 	const cardInnerWidth = Math.max(1, cardWidth - 1);
 	const padX = width < 44 ? 1 : 2;
 	const leftPad = " ".repeat(padX);
-	const maxContentWidth = Math.max(1, cardInnerWidth - padX * 2);
+	const maxContentWidth = blockContentWidth(width);
 
 	const out: string[] = [];
-	out.push(`${outer}${rail}${paintSurfaceLine("", panelBg, cardInnerWidth)}${outer}`);
-	out.push(`${outer}${rail}${paintSurfaceLine(`${leftPad}${header}`, panelBg, cardInnerWidth)}${outer}`);
+	if (header !== undefined) {
+		out.push(`${outer}${rail}${paintSurfaceLine("", panelBg, cardInnerWidth)}${outer}`);
+		out.push(`${outer}${rail}${paintSurfaceLine(`${leftPad}${header}`, panelBg, cardInnerWidth)}${outer}`);
+		if (bodyLines.length) {
+			out.push(`${outer}${rail}${paintSurfaceLine("", panelBg, cardInnerWidth)}${outer}`);
+		}
+	}
 
 	const limit = opts.previewLimit ?? COLLAPSED_PREVIEW_LIMIT;
 	const collapseMode = opts.collapseMode ?? "head";
@@ -256,9 +275,6 @@ function renderBlockLines(
 			const tailCount = Math.max(1, limit - 1);
 			const hidden = bodyLines.length - tailCount;
 			const visible = bodyLines.slice(-tailCount);
-			if (!opts.skipHeaderGap) {
-				out.push(`${outer}${rail}${paintSurfaceLine("", panelBg, cardInnerWidth)}${outer}`);
-			}
 			const label = `(${hidden} earlier ${hidden === 1 ? "line" : "lines"}, ctrl+o to expand)`;
 			out.push(
 				`${outer}${rail}${paintSurfaceLine(`${leftPad}${dimAnsi}${truncateToWidth(label, maxContentWidth, "…")}\x1b[39m`, panelBg, cardInnerWidth)}${outer}`,
@@ -270,9 +286,6 @@ function renderBlockLines(
 		} else {
 			const visible = bodyLines.slice(0, limit);
 			const remaining = bodyLines.length - limit;
-			if (visible.length > 0 && !opts.skipHeaderGap) {
-				out.push(`${outer}${rail}${paintSurfaceLine("", panelBg, cardInnerWidth)}${outer}`);
-			}
 			for (const line of visible) {
 				const clipped = visibleWidth(line) > maxContentWidth ? truncateToWidth(line, maxContentWidth, "…") : line;
 				out.push(`${outer}${rail}${paintSurfaceLine(`${leftPad}${clipped}`, panelBg, cardInnerWidth)}${outer}`);
@@ -283,9 +296,6 @@ function renderBlockLines(
 			);
 		}
 	} else {
-		if (bodyLines.length > 0 && !opts.skipHeaderGap) {
-			out.push(`${outer}${rail}${paintSurfaceLine("", panelBg, cardInnerWidth)}${outer}`);
-		}
 		for (const line of bodyLines) {
 			const clipped = visibleWidth(line) > maxContentWidth ? truncateToWidth(line, maxContentWidth, "…") : line;
 			out.push(`${outer}${rail}${paintSurfaceLine(`${leftPad}${clipped}`, panelBg, cardInnerWidth)}${outer}`);
@@ -440,8 +450,9 @@ export function resolveToolRenderer(
 	const isBlock = BLOCK_TOOLS.has(toolName);
 	const downstream = !isInline && !isBlock ? next() : undefined;
 
-	// Preserve downstream plugin custom renderers for third-party / MCP tools that supply their own
-	if (downstream && (downstream.renderCall || downstream.renderResult)) {
+	// Keep Pi's script highlighter, nested call progress and output previews inside our card.
+	const codemode = toolName === "codemode" ? downstream : undefined;
+	if (toolName !== "codemode" && (downstream?.renderCall || downstream?.renderResult)) {
 		return downstream;
 	}
 
@@ -449,6 +460,9 @@ export function resolveToolRenderer(
 		renderShell: "self",
 		renderCall(args: unknown, theme: Theme, context: ToolRenderContext): Component {
 			const state = getState(context);
+			if (codemode?.renderCall) {
+				state.codemodeCall = codemode.renderCall(args, theme, { ...context, lastComponent: state.codemodeCall });
+			}
 			state.callArgs = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
 			state.cwd = context.cwd;
 			state.expanded = context.expanded;
@@ -460,13 +474,27 @@ export function resolveToolRenderer(
 			state.callComponent = comp;
 			return comp;
 		},
-		renderResult(
-			result: ToolResultPayload,
-			options: { expanded: boolean; isPartial: boolean },
-			theme: Theme,
-			context: ToolRenderContext,
-		): Component {
+		renderResult(result, options, theme, context): Component {
 			const state = getState(context);
+			if (codemode?.renderResult) {
+				state.codemodeResult = codemode.renderResult(result, options, theme, {
+					...context,
+					lastComponent: state.codemodeResult,
+				});
+				// Pi also reads the result separately for HTML export. Continue the same card
+				// in the result slot, using the call's bottom padding as the separator.
+				const resultComponent = state.codemodeResult;
+				return getOrCreateCachedComponent(context.lastComponent, getTheme, (width, currentTheme) => {
+					const lines = resultComponent.render(blockContentWidth(width));
+					const body = lines.length && !stripAnsi(lines[0]).trim() ? lines.slice(1) : lines;
+					if (!body.length) return [];
+					return renderBlockLines(width, currentTheme, undefined, body, {
+						running: options.isPartial && context.executionStarted,
+						isError: context.isError,
+						expanded: true,
+					});
+				});
+			}
 			state.result = result;
 			state.cwd = context.cwd;
 			state.expanded = options.expanded;
@@ -500,7 +528,7 @@ function renderUnified(
 	requestToolFrame: () => void,
 ): CachedToolComponent {
 	const running = state.isPartial && state.executionStarted;
-	if (running && !state.spinnerTimer) {
+	if (running && toolName !== "codemode" && !state.spinnerTimer) {
 		state.spinnerTimer = setInterval(() => {
 			state.spinnerIdx = (state.spinnerIdx + 1) % SPINNER.length;
 			requestToolFrame();
@@ -514,10 +542,32 @@ function renderUnified(
 	return getOrCreateCachedComponent(context.lastComponent, getTheme, (width, theme) => {
 		const extra = opencodeExtra(theme);
 		const args = state.callArgs ?? {};
-		const output = extractText(state.result);
 		const mutedFg = fgAnsiFor(theme, extra?.textMuted, "muted");
 		const titleFg = fgAnsiFor(theme, extra?.text, "toolTitle");
 
+		if (toolName === "codemode") {
+			const innerWidth = blockContentWidth(width);
+			const call = state.codemodeCall?.render(innerWidth);
+			const title = call?.[0];
+			const header = title && stripAnsi(title).trim() !== "codemode" ? title : `${mutedFg}# Codemode\x1b[39m`;
+			const body = call ? call.slice(1) : highlightCode(str(args.code), "javascript");
+			if (state.result) {
+				const output = extractCodemodeOutput(state.result);
+				if (output) {
+					const outFg = state.isError ? fgAnsiFor(theme, extra?.error, "error") : mutedFg;
+					body.push("");
+					for (const line of stripAnsi(output).split("\n")) body.push(`${outFg}${line}\x1b[39m`);
+				}
+			}
+			return renderBlockLines(width, theme, header, body, {
+				running,
+				isError: state.isError,
+				// Pi already limits the script preview when collapsed.
+				expanded: state.expanded || !!state.codemodeCall,
+			});
+		}
+
+		const output = extractText(state.result);
 		if (toolName === "bash" || toolName === "powershell") {
 			const cmd = str(args.command).replace(/\s+/g, " ").trim();
 			const spinnerChar = SPINNER[state.spinnerIdx % SPINNER.length];
@@ -585,10 +635,7 @@ function renderUnified(
 			const header = relPath
 				? `${mutedFg}← Edit ${relPath}\x1b[39m`
 				: `${mutedFg}${running ? `${SPINNER[state.spinnerIdx % SPINNER.length]} ` : ""}# Preparing edit…\x1b[39m`;
-			const outerPad = outerMargin(width);
-			const cardInnerWidth = Math.max(1, width - outerPad * 2 - 1);
-			const padX = width < 44 ? 1 : 2;
-			const body = buildEditDiffLines(args, state.result, theme, Math.max(4, cardInnerWidth - padX * 2));
+			const body = buildEditDiffLines(args, state.result, theme, Math.max(4, blockContentWidth(width)));
 			return renderBlockLines(width, theme, header, body, {
 				running,
 				isError: state.isError,
