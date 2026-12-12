@@ -1,0 +1,48 @@
+{
+  "name": "pi-opencode-ui",
+  "version": "0.1.0",
+  "description": "OpenCode v2-style interactive UI, theme, and streaming presentation for Pi",
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "src",
+    "themes",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "tui",
+    "opencode"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ],
+    "themes": [
+      "./themes"
+    ]
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "bench": "node --experimental-strip-types test/bench.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": ">=1.8.0 <2",
+    "@earendil-works/pi-coding-agent": ">=1.8.0 <2",
+    "@earendil-works/pi-tui": ">=1.8.0 <2"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
+    "@types/node": "^22.19.0",
+    "@xterm/headless": "^5.5.0",
+    "typescript": "~6.0.0"
+  }
+}
