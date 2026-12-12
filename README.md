@@ -4,13 +4,13 @@ OpenCode v2-style interactive UI, dual dark/light themes, and high-performance s
 
 ## Features
 
-- **Welcome & Header (`src/header.ts`)**: Centered OpenCode v2 ASCII block logo on fresh sessions, collapsing cleanly to a single-line header once conversation begins.
-- **Prompt Card (`src/editor.ts`)**: Left `┃` accent bar, SGR-safe tinted surface (`promptBg`), inline metadata row (`Agent · Model Provider · Variant`), bottom half-block cap (`╹▀`), `!` Shell mode visual indicator, and styled `/` & `@` autocomplete.
-- **Responsive Status Footer (`src/footer.ts`)**: Async git branch (`cwd:branch`), live working spinner + `esc` interrupt confirmation, session context usage & cost, and narrow-terminal priority truncation (`Context > Cost > Key hints > Branch`).
+- **Welcome & Header (`src/header.ts`)**: Centered OpenCode v2 ASCII block logo on fresh sessions, collapsing cleanly once conversation begins (showing only session name when set).
+- **Prompt Card (`src/editor.ts`)**: Outer 2-col framing, left `┃` accent bar (`primary` blue / `secondary` purple in `!` shell mode), elevated `promptBg` surface (`#202020` / `#eeeeee`), breathing metadata row (`Agent · Model Provider · Variant`), bottom half-block cap (`╹▀`), `Esc` shell-exit & 5s double-`Esc` interrupt, and dual-rail styled `/` & `@` autocomplete.
+- **Responsive Status Footer (`src/footer.ts`, `src/spinner.ts`)**: Async git branch (`cwd:branch`), live 8-cell Knight Rider block scanner (`■`/`⬝`) + `esc interrupt` / `esc again to interrupt`, formatted context (`48.2K (24%)`) & cost (`$0.14`), and narrow-terminal priority truncation (`Context > Cost > Key hints > Branch`).
 - **Output Stream & Tool Cards (`src/stream-decorator.ts`, `src/tools.ts`, `src/entry-footer.ts`)**:
-  - `UserMessage`: Left `┃` accent bar + `bgPanel` tinted block with `OSC 133` marker & `WeakMap` array-identity caching.
-  - `AssistantMessage`: 3-column alignment + collapsed `+ Thought: <summary> · <duration>` header + turn footer (`Agent · Model · Duration`).
-  - `InlineTool` (`read`, `grep`, `find`, `ls`, `web_fetch`, `web_search`) & `BlockTool` (`bash`, `write`, `edit` colored diffs) with 24-line collapsed preview and 30fps coalesced streaming frames.
+  - `UserMessage`: Outer 2-col framing + left `┃` accent bar + `bgPanel` tinted block with `OSC 133` marker & `WeakMap` array-identity caching.
+  - `AssistantMessage`: Aligned content column (col 5) + collapsed `+ Thought: <summary> · <duration>` header + turn footer (`Agent · Model · Duration`).
+  - `InlineTool` (`read`, `grep`, `find`, `ls`, `web_fetch`, `web_search`) & `BlockTool` (`bash` with 10-line tail collapse, `write` with 24-line syntax preview, `edit` with line-numbered `PatchDiff` & colored gutters, plus `!`/`!!` `BashExecutionComponent` framing) with 30fps coalesced streaming frames.
 - **Dark / Light Themes (`themes/opencode-dark.json`, `themes/opencode-light.json`)**: WCAG-calibrated OpenCode v2 palettes that follow terminal appearance automatically and support runtime switching via `/opencode-theme [auto|dark|light]`.
 
 ## Usage

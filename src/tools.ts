@@ -1,3 +1,4 @@
+import { isAbsolute, relative } from "node:path";
 import {
 	getLanguageFromPath,
 	highlightCode,
@@ -5,19 +6,23 @@ import {
 	type ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import { type Component, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-
-type ToolRenderContext = Parameters<NonNullable<ToolRenderers["renderCall"]>>[2];
 import {
 	bgAnsiFor,
 	cachedFgAnsi,
+	contentIndent,
 	fgAnsiFor,
 	opencodeExtra,
+	outerMargin,
 	paintSurfaceLine,
 	themeCacheKey,
 } from "./palette.ts";
 
+type ToolRenderContext = Parameters<NonNullable<ToolRenderers["renderCall"]>>[2];
+
 const COLLAPSED_PREVIEW_LIMIT = 24;
+const SHELL_COLLAPSED_LIMIT = 10;
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
+const EMPTY_COMPONENT: Component = { render: () => [], invalidate: () => {} };
 
 type ToolResultPayload = {
 	content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
@@ -72,6 +77,8 @@ class CachedToolComponent implements Component {
 interface ToolUiState {
 	callArgs?: Record<string, unknown>;
 	result?: ToolResultPayload;
+	cwd?: string;
+	callComponent?: CachedToolComponent;
 	expanded: boolean;
 	isPartial: boolean;
 	isError: boolean;
@@ -123,10 +130,21 @@ function extractText(result?: ToolResultPayload): string {
 		.trim();
 }
 
-function formatDuration(ms: number | undefined): string {
-	if (ms === undefined || !Number.isFinite(ms) || ms < 0) return "";
-	if (ms < 1000) return `${Math.round(ms)}ms`;
-	return `${(ms / 1000).toFixed(1)}s`;
+export function formatToolPath(rawPath: string, cwd?: string): string {
+	if (!rawPath) return "";
+	if (cwd && isAbsolute(rawPath)) {
+		const rel = relative(cwd, rawPath);
+		if (rel === "") return ".";
+		if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+			return rel;
+		}
+	}
+	const home = process.env.HOME || process.env.USERPROFILE;
+	if (home) {
+		if (rawPath === home) return "~";
+		if (rawPath.startsWith(`${home}/`)) return `~${rawPath.slice(home.length)}`;
+	}
+	return rawPath;
 }
 
 function formatArgsSummary(args: Record<string, unknown> | undefined): string {
@@ -149,52 +167,43 @@ function renderInlineLines(
 		isError: boolean;
 		expanded: boolean;
 		output?: string;
-		durationMs?: number;
 	},
 ): readonly string[] {
 	const extra = opencodeExtra(theme);
-	const colorMode = theme.getColorMode();
-	const padLeft = width < 44 ? 1 : 3;
-	const pad = " ".repeat(padLeft);
-	const innerWidth = Math.max(1, width - padLeft);
+	const outerPad = outerMargin(width);
+	const indent = " ".repeat(outerPad + contentIndent(width));
+	const maxWidth = Math.max(1, width - outerPad);
+	const innerWidth = Math.max(1, maxWidth - indent.length);
 
 	const iconChar = opts.running ? SPINNER[opts.spinnerIdx % SPINNER.length] : opts.isError ? "✗" : icon;
 	const iconAnsi = opts.isError
 		? fgAnsiFor(theme, extra?.error, "error")
-		: opts.running
-			? fgAnsiFor(theme, extra?.warning, "warning")
-			: fgAnsiFor(theme, extra?.textMuted, "muted");
+		: fgAnsiFor(theme, extra?.textMuted, "muted");
 	const textAnsi = opts.isError
 		? fgAnsiFor(theme, extra?.error, "error")
-		: opts.running
-			? fgAnsiFor(theme, extra?.text, "text")
-			: fgAnsiFor(theme, extra?.textMuted, "muted");
+		: fgAnsiFor(theme, extra?.textMuted, "muted");
 
-	const dur = !opts.running ? formatDuration(opts.durationMs) : "";
-	const durSuffix = dur ? ` ${fgAnsiFor(theme, extra?.dim, "dim")}(${dur})\x1b[39m` : "";
-	const durWidth = dur ? visibleWidth(` (${dur})`) : 0;
-	const maxSummary = Math.max(4, innerWidth - 2 - durWidth);
+	const maxSummary = Math.max(4, innerWidth - 2);
 	const clippedSummary = truncateToWidth(summary, maxSummary, "…");
 	const out: string[] = [
-		truncateToWidth(`${pad}${iconAnsi}${iconChar}\x1b[39m ${textAnsi}${clippedSummary}\x1b[39m${durSuffix}`, width, ""),
+		truncateToWidth(`${indent}${iconAnsi}${iconChar}\x1b[39m ${textAnsi}${clippedSummary}\x1b[39m`, maxWidth, ""),
 	];
 
 	if ((opts.expanded || opts.isError) && opts.output) {
 		const rawLines = stripAnsi(opts.output).split("\n");
 		const limit = opts.expanded ? rawLines.length : 4;
 		const shown = rawLines.slice(0, limit);
-		const borderAnsi = fgAnsiFor(theme, extra?.borderSubtle, "borderMuted");
 		const outAnsi = opts.isError ? fgAnsiFor(theme, extra?.error, "error") : fgAnsiFor(theme, extra?.textMuted, "toolOutput");
 		for (const line of shown) {
-			const body = truncateToWidth(line, Math.max(1, innerWidth - 4), "…");
-			out.push(truncateToWidth(`${pad}  ${borderAnsi}│\x1b[39m ${outAnsi}${body}\x1b[39m`, width, ""));
+			const body = truncateToWidth(line, Math.max(1, innerWidth - 2), "…");
+			out.push(truncateToWidth(`${indent}  ${outAnsi}${body}\x1b[39m`, maxWidth, ""));
 		}
 		if (rawLines.length > limit) {
 			const rem = rawLines.length - limit;
 			out.push(
 				truncateToWidth(
-					`${pad}  ${borderAnsi}│\x1b[39m ${fgAnsiFor(theme, extra?.dim, "dim")}… (+${rem} more lines)\x1b[39m`,
-					width,
+					`${indent}  ${fgAnsiFor(theme, extra?.dim, "dim")}… (+${rem} more lines)\x1b[39m`,
+					maxWidth,
 					"",
 				),
 			);
@@ -213,7 +222,9 @@ function renderBlockLines(
 		running: boolean;
 		isError: boolean;
 		expanded: boolean;
-		durationMs?: number;
+		collapseMode?: "head" | "tail";
+		previewLimit?: number;
+		skipHeaderGap?: boolean;
 	},
 ): readonly string[] {
 	const extra = opencodeExtra(theme);
@@ -224,34 +235,127 @@ function renderBlockLines(
 			: fgAnsiFor(theme, extra?.borderSubtle, "borderMuted");
 	const panelBg = bgAnsiFor(theme, extra?.bgPanel, "toolPendingBg");
 	const rail = `${railAnsi}┃\x1b[39m`;
-	const innerWidth = Math.max(1, width - 1);
+	const outerPad = outerMargin(width);
+	const outer = " ".repeat(outerPad);
+	const cardWidth = Math.max(4, width - outerPad * 2);
+	const cardInnerWidth = Math.max(1, cardWidth - 1);
 	const padX = width < 44 ? 1 : 2;
 	const leftPad = " ".repeat(padX);
+	const maxContentWidth = Math.max(1, cardInnerWidth - padX * 2);
 
 	const out: string[] = [];
-	const dur = !opts.running ? formatDuration(opts.durationMs) : "";
-	const headerSuffix = dur ? ` ${fgAnsiFor(theme, extra?.dim, "dim")}${dur}\x1b[39m` : "";
-	out.push(`${rail}${paintSurfaceLine("", panelBg, innerWidth)}`);
-	out.push(`${rail}${paintSurfaceLine(`${leftPad}${header}${headerSuffix}`, panelBg, innerWidth)}`);
+	out.push(`${outer}${rail}${paintSurfaceLine("", panelBg, cardInnerWidth)}${outer}`);
+	out.push(`${outer}${rail}${paintSurfaceLine(`${leftPad}${header}`, panelBg, cardInnerWidth)}${outer}`);
 
-	const limit = opts.expanded ? bodyLines.length : COLLAPSED_PREVIEW_LIMIT;
-	const visible = bodyLines.slice(0, limit);
-	if (visible.length > 0) {
-		out.push(`${rail}${paintSurfaceLine("", panelBg, innerWidth)}`);
-		for (const line of visible) {
-			const clipped = truncateToWidth(line, Math.max(1, innerWidth - padX * 2), "…");
-			out.push(`${rail}${paintSurfaceLine(`${leftPad}${clipped}`, panelBg, innerWidth)}`);
+	const limit = opts.previewLimit ?? COLLAPSED_PREVIEW_LIMIT;
+	const collapseMode = opts.collapseMode ?? "head";
+	const dimAnsi = fgAnsiFor(theme, extra?.dim, "dim");
+
+	if (!opts.expanded && bodyLines.length > limit) {
+		if (collapseMode === "tail") {
+			const tailCount = Math.max(1, limit - 1);
+			const hidden = bodyLines.length - tailCount;
+			const visible = bodyLines.slice(-tailCount);
+			if (!opts.skipHeaderGap) {
+				out.push(`${outer}${rail}${paintSurfaceLine("", panelBg, cardInnerWidth)}${outer}`);
+			}
+			const label = `(${hidden} earlier ${hidden === 1 ? "line" : "lines"}, ctrl+o to expand)`;
+			out.push(
+				`${outer}${rail}${paintSurfaceLine(`${leftPad}${dimAnsi}${truncateToWidth(label, maxContentWidth, "…")}\x1b[39m`, panelBg, cardInnerWidth)}${outer}`,
+			);
+			for (const line of visible) {
+				const clipped = visibleWidth(line) > maxContentWidth ? truncateToWidth(line, maxContentWidth, "…") : line;
+				out.push(`${outer}${rail}${paintSurfaceLine(`${leftPad}${clipped}`, panelBg, cardInnerWidth)}${outer}`);
+			}
+		} else {
+			const visible = bodyLines.slice(0, limit);
+			const remaining = bodyLines.length - limit;
+			if (visible.length > 0 && !opts.skipHeaderGap) {
+				out.push(`${outer}${rail}${paintSurfaceLine("", panelBg, cardInnerWidth)}${outer}`);
+			}
+			for (const line of visible) {
+				const clipped = visibleWidth(line) > maxContentWidth ? truncateToWidth(line, maxContentWidth, "…") : line;
+				out.push(`${outer}${rail}${paintSurfaceLine(`${leftPad}${clipped}`, panelBg, cardInnerWidth)}${outer}`);
+			}
+			const hintText = `… (+${remaining} more lines, ctrl+o to expand)`;
+			out.push(
+				`${outer}${rail}${paintSurfaceLine(`${leftPad}${dimAnsi}${truncateToWidth(hintText, maxContentWidth, "…")}\x1b[39m`, panelBg, cardInnerWidth)}${outer}`,
+			);
+		}
+	} else {
+		if (bodyLines.length > 0 && !opts.skipHeaderGap) {
+			out.push(`${outer}${rail}${paintSurfaceLine("", panelBg, cardInnerWidth)}${outer}`);
+		}
+		for (const line of bodyLines) {
+			const clipped = visibleWidth(line) > maxContentWidth ? truncateToWidth(line, maxContentWidth, "…") : line;
+			out.push(`${outer}${rail}${paintSurfaceLine(`${leftPad}${clipped}`, panelBg, cardInnerWidth)}${outer}`);
 		}
 	}
-	if (bodyLines.length > limit) {
-		const remaining = bodyLines.length - limit;
-		const hint = fgAnsiFor(theme, extra?.dim, "dim");
-		out.push(
-			`${rail}${paintSurfaceLine(`${leftPad}${hint}… (+${remaining} more lines, ctrl+o to expand)\x1b[39m`, panelBg, innerWidth)}`,
-		);
-	}
-	out.push(`${rail}${paintSurfaceLine("", panelBg, innerWidth)}`);
+
+	out.push(`${outer}${rail}${paintSurfaceLine("", panelBg, cardInnerWidth)}${outer}`);
 	return out;
+}
+
+const PI_NUMBERED_DIFF_LINE_RE = /^([+\- ])(\s*\d+|\s+)\s(.*)$/;
+
+interface ParsedDiffRow {
+	kind: "add" | "remove" | "context" | "hunk" | "skip";
+	lineNum: string;
+	text: string;
+}
+
+function parseDiffRows(rawDiffLines: string[]): ParsedDiffRow[] {
+	// Detect Pi's line-numbered display diff format (`+12 code`, `-12 code`, ` 12 code`, `    ...`)
+	const piMatches = rawDiffLines.map((l) => PI_NUMBERED_DIFF_LINE_RE.exec(l));
+	const looksLikePiFormat =
+		rawDiffLines.length > 0 &&
+		piMatches.some((m) => m !== null && m[2].trim().length > 0) &&
+		!rawDiffLines.some((l) => l.startsWith("@@"));
+
+	if (looksLikePiFormat) {
+		return rawDiffLines.map((line, i) => {
+			const m = piMatches[i];
+			if (!m) {
+				return { kind: "context", lineNum: "", text: line };
+			}
+			const [, sign, numPart, code] = m;
+			const lineNum = numPart.trim();
+			if (sign === " " && !lineNum && code.trim() === "...") {
+				return { kind: "skip", lineNum: "", text: "…" };
+			}
+			if (sign === "+") return { kind: "add", lineNum, text: code };
+			if (sign === "-") return { kind: "remove", lineNum, text: code };
+			return { kind: "context", lineNum, text: code };
+		});
+	}
+
+	// Standard unified diff (`@@ -oldStart,count +newStart,count @@`)
+	const rows: ParsedDiffRow[] = [];
+	let oldLine = 1;
+	let newLine = 1;
+	for (const line of rawDiffLines) {
+		if (line.startsWith("+++") || line.startsWith("---")) continue;
+		const hunkMatch = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/.exec(line);
+		if (hunkMatch) {
+			oldLine = Number(hunkMatch[1]);
+			newLine = Number(hunkMatch[2]);
+			rows.push({ kind: "hunk", lineNum: "", text: line });
+			continue;
+		}
+		if (line.startsWith("+")) {
+			rows.push({ kind: "add", lineNum: String(newLine++), text: line.slice(1) });
+			continue;
+		}
+		if (line.startsWith("-")) {
+			rows.push({ kind: "remove", lineNum: String(oldLine++), text: line.slice(1) });
+			continue;
+		}
+		const content = line.startsWith(" ") ? line.slice(1) : line;
+		rows.push({ kind: "context", lineNum: String(newLine), text: content });
+		oldLine++;
+		newLine++;
+	}
+	return rows;
 }
 
 function buildEditDiffLines(
@@ -264,9 +368,16 @@ function buildEditDiffLines(
 	const colorMode = theme.getColorMode();
 	const addedFg = fgAnsiFor(theme, extra?.diffAdded, "toolDiffAdded");
 	const removedFg = fgAnsiFor(theme, extra?.diffRemoved, "toolDiffRemoved");
+	const addedSignFg = extra ? cachedFgAnsi(extra.diffHighlightAdded, colorMode) : addedFg;
+	const removedSignFg = extra ? cachedFgAnsi(extra.diffHighlightRemoved, colorMode) : removedFg;
 	const ctxFg = fgAnsiFor(theme, extra?.diffContext, "toolDiffContext");
+	const textFg = fgAnsiFor(theme, extra?.text, "text");
+	const lnFg = fgAnsiFor(theme, extra?.diffLineNumber, "dim");
 	const addedBg = extra ? bgAnsiFor(theme, extra.diffAddedBg) : "";
 	const removedBg = extra ? bgAnsiFor(theme, extra.diffRemovedBg) : "";
+	const addedLnBg = extra ? bgAnsiFor(theme, extra.diffAddedLineNumberBg) : addedBg;
+	const removedLnBg = extra ? bgAnsiFor(theme, extra.diffRemovedLineNumberBg) : removedBg;
+	const panelBg = bgAnsiFor(theme, extra?.bgPanel, "toolPendingBg");
 
 	const detailsDiff =
 		result?.details && typeof result.details === "object" && "diff" in result.details
@@ -275,7 +386,7 @@ function buildEditDiffLines(
 
 	let rawDiffLines: string[];
 	if (detailsDiff) {
-		rawDiffLines = detailsDiff.split("\n");
+		rawDiffLines = stripAnsi(detailsDiff).split("\n");
 	} else {
 		const oldText = str(args?.oldText ?? args?.old_string);
 		const newText = str(args?.newText ?? args?.new_string);
@@ -285,18 +396,34 @@ function buildEditDiffLines(
 		];
 	}
 
-	return rawDiffLines.map((line) => {
-		const clipped = truncateToWidth(stripAnsi(line), Math.max(1, maxContentWidth), "…");
-		if (line.startsWith("+") && !line.startsWith("+++")) {
-			return `${addedBg}${addedFg}${clipped}\x1b[39;49m`;
-		}
-		if (line.startsWith("-") && !line.startsWith("---")) {
-			return `${removedBg}${removedFg}${clipped}\x1b[39;49m`;
-		}
-		if (line.startsWith("@@")) {
+	const rows = parseDiffRows(rawDiffLines);
+	const numWidth = Math.max(
+		2,
+		rows.reduce((max, r) => Math.max(max, r.lineNum.length), 0),
+	);
+	const gutterWidth = numWidth + 1;
+	const codeBudget = Math.max(4, maxContentWidth - gutterWidth - 2);
+
+	return rows.map((row) => {
+		if (row.kind === "hunk") {
+			const clipped = truncateToWidth(row.text, maxContentWidth, "…");
 			return `${extra ? cachedFgAnsi(extra.info, colorMode) : ctxFg}${clipped}\x1b[39m`;
 		}
-		return `${ctxFg}${clipped}\x1b[39m`;
+		if (row.kind === "skip") {
+			return `${lnFg}${" ".repeat(gutterWidth)}  ${row.text}\x1b[39m`;
+		}
+
+		const lnPadded = row.lineNum.padStart(numWidth, " ") + " ";
+		const clippedCode = truncateToWidth(row.text, codeBudget, "…");
+		const codePad = " ".repeat(Math.max(0, codeBudget - visibleWidth(clippedCode)));
+
+		if (row.kind === "add") {
+			return `${addedLnBg}${lnFg}${lnPadded}\x1b[49m${addedBg}${addedSignFg}+ ${addedFg}${clippedCode}${codePad}\x1b[39;49m`;
+		}
+		if (row.kind === "remove") {
+			return `${removedLnBg}${lnFg}${lnPadded}\x1b[49m${removedBg}${removedSignFg}- ${removedFg}${clippedCode}${codePad}\x1b[39;49m`;
+		}
+		return `${panelBg}${lnFg}${lnPadded}  ${textFg}${clippedCode}\x1b[39;49m`;
 	});
 }
 
@@ -323,11 +450,15 @@ export function resolveToolRenderer(
 		renderCall(args: unknown, theme: Theme, context: ToolRenderContext): Component {
 			const state = getState(context);
 			state.callArgs = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
+			state.cwd = context.cwd;
 			state.expanded = context.expanded;
 			state.isPartial = context.isPartial;
 			state.isError = context.isError;
 			state.executionStarted = context.executionStarted;
-			return renderUnified(toolName, state, theme, context, getTheme, requestToolFrame);
+			state.durationMs = context.durationMs;
+			const comp = renderUnified(toolName, state, theme, context, getTheme, requestToolFrame);
+			state.callComponent = comp;
+			return comp;
 		},
 		renderResult(
 			result: ToolResultPayload,
@@ -337,10 +468,24 @@ export function resolveToolRenderer(
 		): Component {
 			const state = getState(context);
 			state.result = result;
+			state.cwd = context.cwd;
 			state.expanded = options.expanded;
 			state.isPartial = options.isPartial;
 			state.isError = context.isError;
 			state.durationMs = context.durationMs;
+			// When ToolExecutionComponent mounted callComponent via renderCall(), update it in-place
+			// and return an empty placeholder so the tool is never rendered twice!
+			if (state.callComponent) {
+				renderUnified(
+					toolName,
+					state,
+					theme,
+					{ ...context, lastComponent: state.callComponent },
+					getTheme,
+					requestToolFrame,
+				);
+				return EMPTY_COMPONENT;
+			}
 			return renderUnified(toolName, state, theme, context, getTheme, requestToolFrame);
 		},
 	};
@@ -353,7 +498,7 @@ function renderUnified(
 	context: ToolRenderContext,
 	getTheme: () => Theme,
 	requestToolFrame: () => void,
-): Component {
+): CachedToolComponent {
 	const running = state.isPartial && state.executionStarted;
 	if (running && !state.spinnerTimer) {
 		state.spinnerTimer = setInterval(() => {
@@ -370,13 +515,19 @@ function renderUnified(
 		const extra = opencodeExtra(theme);
 		const args = state.callArgs ?? {};
 		const output = extractText(state.result);
+		const mutedFg = fgAnsiFor(theme, extra?.textMuted, "muted");
+		const titleFg = fgAnsiFor(theme, extra?.text, "toolTitle");
 
 		if (toolName === "bash" || toolName === "powershell") {
 			const cmd = str(args.command).replace(/\s+/g, " ").trim();
-			const titleFg = fgAnsiFor(theme, extra?.text, "toolTitle");
-			const header = running
-				? `${fgAnsiFor(theme, extra?.warning, "warning")}${SPINNER[state.spinnerIdx % SPINNER.length]}\x1b[39m ${titleFg}${cmd || "Running command…"}\x1b[39m`
-				: `${fgAnsiFor(theme, extra?.textMuted, "muted")}$\x1b[39m ${titleFg}${cmd || "(command)"}\x1b[39m`;
+			const spinnerChar = SPINNER[state.spinnerIdx % SPINNER.length];
+			const header = !cmd
+				? running
+					? `${mutedFg}${spinnerChar}\x1b[39m ${titleFg}Writing command…\x1b[39m`
+					: `${mutedFg}Writing command…\x1b[39m`
+				: running
+					? `${titleFg}${spinnerChar} ${cmd}\x1b[39m`
+					: `${titleFg}$ ${cmd}\x1b[39m`;
 			const outFg = state.isError
 				? fgAnsiFor(theme, extra?.error, "error")
 				: fgAnsiFor(theme, extra?.textMuted, "toolOutput");
@@ -389,21 +540,33 @@ function renderUnified(
 				running,
 				isError: state.isError,
 				expanded: state.expanded,
-				durationMs: state.durationMs,
+				collapseMode: "tail",
+				previewLimit: SHELL_COLLAPSED_LIMIT,
 			});
 		}
 
 		if (toolName === "write") {
-			const path = str(args.path) || str(args.file_path);
+			const rawPath = str(args.path) || str(args.file_path);
+			const relPath = formatToolPath(rawPath, state.cwd);
+			if (!state.result) {
+				return renderInlineLines(width, theme, "←", relPath ? `Write ${relPath}` : "Preparing write…", {
+					running: running || !relPath,
+					spinnerIdx: state.spinnerIdx,
+					isError: state.isError,
+					expanded: state.expanded,
+				});
+			}
 			const content = str(args.content);
-			const header = `${fgAnsiFor(theme, extra?.textMuted, "muted")}# Wrote\x1b[39m ${fgAnsiFor(theme, extra?.text, "toolTitle")}${path}\x1b[39m`;
-			const lang = getLanguageFromPath(path);
+			const header = `${mutedFg}# Wrote ${relPath}\x1b[39m`;
+			const lang = getLanguageFromPath(rawPath);
 			const cacheKey = `${themeCacheKey(theme)}:${lang ?? ""}:${content.length}:${content.slice(0, 64)}`;
 			let highlighted: string[];
 			if (state.cachedHighlight?.key === cacheKey) {
 				highlighted = state.cachedHighlight.lines;
 			} else {
-				const maxHighlight = state.expanded ? content : content.split("\n").slice(0, COLLAPSED_PREVIEW_LIMIT + 1).join("\n");
+				const maxHighlight = state.expanded
+					? content
+					: content.split("\n").slice(0, COLLAPSED_PREVIEW_LIMIT + 1).join("\n");
 				highlighted = maxHighlight ? highlightCode(maxHighlight, lang) : [];
 				state.cachedHighlight = { key: cacheKey, lines: highlighted };
 			}
@@ -413,65 +576,98 @@ function renderUnified(
 				running,
 				isError: state.isError,
 				expanded: state.expanded,
-				durationMs: state.durationMs,
 			});
 		}
 
 		if (toolName === "edit") {
-			const path = str(args.path) || str(args.file_path);
-			const header = `${fgAnsiFor(theme, extra?.textMuted, "muted")}← Edit\x1b[39m ${fgAnsiFor(theme, extra?.text, "toolTitle")}${path}\x1b[39m`;
+			const rawPath = str(args.path) || str(args.file_path);
+			const relPath = formatToolPath(rawPath, state.cwd);
+			const header = relPath
+				? `${mutedFg}← Edit ${relPath}\x1b[39m`
+				: `${mutedFg}${running ? `${SPINNER[state.spinnerIdx % SPINNER.length]} ` : ""}# Preparing edit…\x1b[39m`;
+			const outerPad = outerMargin(width);
+			const cardInnerWidth = Math.max(1, width - outerPad * 2 - 1);
 			const padX = width < 44 ? 1 : 2;
-			const body = buildEditDiffLines(args, state.result, theme, Math.max(4, width - 1 - padX * 2));
+			const body = buildEditDiffLines(args, state.result, theme, Math.max(4, cardInnerWidth - padX * 2));
 			return renderBlockLines(width, theme, header, body, {
 				running,
 				isError: state.isError,
 				expanded: state.expanded,
-				durationMs: state.durationMs,
 			});
 		}
 
 		// Inline tools + generic fallback
 		let icon = "✓";
 		let summary = `${toolName}${formatArgsSummary(args) ? ` ${formatArgsSummary(args)}` : ""}`;
+		let inlineRunning = running;
+
 		if (toolName === "read") {
 			icon = "→";
-			const p = str(args.path) || str(args.file_path);
-			const offset = num(args.offset);
-			const limit = num(args.limit);
-			const range =
-				offset !== undefined || limit !== undefined
-					? `:${offset ?? 1}-${limit !== undefined ? (offset ?? 1) + limit - 1 : ""}`
-					: "";
-			summary = `Read ${p}${range}`;
+			const p = formatToolPath(str(args.path) || str(args.file_path), state.cwd);
+			if (!p) {
+				summary = "Reading file…";
+				inlineRunning = true;
+			} else {
+				const offset = num(args.offset);
+				const limit = num(args.limit);
+				const range =
+					offset !== undefined || limit !== undefined
+						? `:${offset ?? 1}-${limit !== undefined ? (offset ?? 1) + limit - 1 : ""}`
+						: "";
+				summary = `Read ${p}${range}`;
+			}
 		} else if (toolName === "grep") {
 			icon = "✱";
 			const pattern = str(args.pattern);
-			const p = str(args.path);
-			const matches = output ? output.split("\n").filter(Boolean).length : 0;
-			summary = `Grep "${pattern}"${p ? ` in ${p}` : ""}${state.result ? ` (${matches} matches)` : ""}`;
+			if (!pattern) {
+				summary = "Searching content…";
+				inlineRunning = true;
+			} else {
+				const p = formatToolPath(str(args.path), state.cwd);
+				const matches = output ? output.split("\n").filter(Boolean).length : 0;
+				const matchWord = matches === 1 ? "match" : "matches";
+				summary = `Grep "${pattern}"${p ? ` in ${p}` : ""}${state.result ? ` (${matches} ${matchWord})` : ""}`;
+			}
 		} else if (toolName === "find") {
 			icon = "✱";
 			const pattern = str(args.pattern);
-			const p = str(args.path);
-			summary = `Find "${pattern}"${p ? ` in ${p}` : ""}`;
+			if (!pattern) {
+				summary = "Finding files…";
+				inlineRunning = true;
+			} else {
+				const p = formatToolPath(str(args.path), state.cwd);
+				summary = `Find "${pattern}"${p ? ` in ${p}` : ""}`;
+			}
 		} else if (toolName === "ls") {
 			icon = "≡";
-			summary = `List ${str(args.path) || "."}`;
+			const p = formatToolPath(str(args.path), state.cwd) || ".";
+			summary = state.callArgs ? `List ${p}` : "Listing directory…";
 		} else if (toolName === "web_fetch") {
 			icon = "%";
-			summary = `WebFetch ${str(args.url)}`;
+			const url = str(args.url);
+			if (!url) {
+				summary = "Fetching from the web…";
+				inlineRunning = true;
+			} else {
+				summary = `WebFetch ${url}`;
+			}
 		} else if (toolName === "web_search") {
 			icon = "◈";
-			summary = `WebSearch "${str(args.query)}"`;
+			const q = str(args.query);
+			if (!q) {
+				summary = "Searching web…";
+				inlineRunning = true;
+			} else {
+				summary = `WebSearch "${q}"`;
+			}
 		}
 
 		return renderInlineLines(width, theme, icon, summary, {
-			running,
+			running: inlineRunning,
 			spinnerIdx: state.spinnerIdx,
 			isError: state.isError,
 			expanded: state.expanded,
 			output,
-			durationMs: state.durationMs,
 		});
 	});
 }

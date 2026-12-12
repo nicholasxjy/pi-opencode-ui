@@ -77,12 +77,14 @@ describe("OpenCode v2 themes", () => {
 		["light", LIGHT_PALETTE],
 	] as const) {
 		it(`${mode} palette meets WCAG 2.1 contrast thresholds on all key token pairs`, () => {
+			assert.notEqual(p.promptBg, p.bgPanel, `${mode} promptBg must be elevated from bgPanel`);
 			const pairs: Array<[string, string, string, number]> = [
 				["text / bgBase", p.text, p.bgBase, 4.5],
 				["text / bgPanel", p.text, p.bgPanel, 4.5],
 				["text / promptBg", p.text, p.promptBg, 4.5],
 				["primary / bgBase", p.primary, p.bgBase, 4.5],
 				["primary / promptBg", p.primary, p.promptBg, 4.5],
+				["secondary / promptBg", p.secondary, p.promptBg, 4.5],
 				["accent / bgBase", p.accent, p.bgBase, 4.5],
 				["success (mdCode) / bgBase", p.success, p.bgBase, 4.5],
 				["error / bgBase", p.error, p.bgBase, 4.5],
@@ -90,6 +92,7 @@ describe("OpenCode v2 themes", () => {
 				["warning / bgBase", p.warning, p.bgBase, 3.0],
 				["textMuted / bgBase", p.textMuted, p.bgBase, 3.0],
 				["textMuted / bgPanel", p.textMuted, p.bgPanel, 3.0],
+				["textMuted / promptBg", p.textMuted, p.promptBg, 3.0],
 				["dim / bgBase", p.dim, p.bgBase, 3.0],
 				["border / bgBase", p.border, p.bgBase, 3.0],
 				["diffAdded / diffAddedBg", p.diffAdded, p.diffAddedBg, 4.5],

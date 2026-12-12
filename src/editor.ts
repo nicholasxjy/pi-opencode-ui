@@ -14,10 +14,13 @@ import {
 	fgAnsiFor,
 	LIGHT_PALETTE,
 	opencodeExtra,
+	outerMargin,
 	paintSurfaceLine,
 } from "./palette.ts";
 
 const APC_CURSOR_RE = /\x1b_pi:c\x07|\x1b_pi:\/?fc\x07/g;
+const BORDER_LINE_RE = /^(?:─+|.* [↑↓] \d+ more .*)$/;
+const PROMPT_PLACEHOLDER = 'Ask anything… "Fix a TODO in the codebase"';
 
 export interface ModelMeta {
 	agent: string;
@@ -31,13 +34,16 @@ export interface OpenCodeEditorOptions {
 	getModelMeta: () => ModelMeta;
 	onTextChanged?: (editor: OpenCodeEditor) => void;
 	isWorking?: () => boolean;
+	onInterruptCheck?: () => boolean;
 }
 
 export class OpenCodeEditor extends CustomEditor {
 	private getHostTheme: () => Theme;
+	private hostKeybindings: KeybindingsManager;
 	private getModelMeta: () => ModelMeta;
 	private onTextChangedCb?: (editor: OpenCodeEditor) => void;
 	private isWorkingCb?: () => boolean;
+	private onInterruptCheckCb?: () => boolean;
 	private renderedVisibleCount = 1;
 	private renderedHasAutocomplete = false;
 
@@ -48,15 +54,16 @@ export class OpenCodeEditor extends CustomEditor {
 		options: OpenCodeEditorOptions,
 	) {
 		super(tui, editorTheme, keybindings, { paddingX: 2 });
+		this.hostKeybindings = keybindings;
 		this.getHostTheme = options.getTheme;
 		this.getModelMeta = options.getModelMeta;
 		this.onTextChangedCb = options.onTextChanged;
 		this.isWorkingCb = options.isWorking;
+		this.onInterruptCheckCb = options.onInterruptCheck;
 	}
 
 	get isShellMode(): boolean {
-		const text = this.getText();
-		return text.startsWith("!");
+		return this.getText().startsWith("!");
 	}
 
 	override setText(text: string): void {
@@ -65,30 +72,48 @@ export class OpenCodeEditor extends CustomEditor {
 	}
 
 	override handleInput(data: string): void {
+		if (!this.isShowingAutocomplete() && this.hostKeybindings.matches(data, "app.interrupt")) {
+			if (this.isShellMode && !this.isWorkingCb?.()) {
+				this.setText(this.getText().slice(1));
+				return;
+			}
+			if (this.isWorkingCb?.() && this.onInterruptCheckCb?.()) {
+				return;
+			}
+		}
 		super.handleInput(data);
 		this.onTextChangedCb?.(this);
 	}
 
 	override handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		const innerWidth = Math.max(1, event.width - 1);
-		const autocompleteStart = this.renderedVisibleCount + 3;
+		const outerPad = outerMargin(Math.max(4, event.width));
+		const cardWidth = Math.max(4, event.width - outerPad * 2);
+		const cardInnerWidth = Math.max(1, cardWidth - 1);
+		const localX = Math.max(0, event.x - outerPad - 1);
+		// Rendered rows before autocomplete:
+		// 0: top pad, 1..N: text lines, N+1: metadata top pad, N+2: metadata, N+3: bottom cap
+		const autocompleteStart = this.renderedVisibleCount + 4;
 		if (this.renderedHasAutocomplete && event.y >= autocompleteStart) {
 			return super.handleMouse({
 				...event,
-				x: Math.max(0, event.x - 1),
-				y: event.y - 1,
-				width: innerWidth,
+				x: Math.max(0, event.x - outerPad),
+				y: event.y - 2,
+				width: cardInnerWidth,
 			});
 		}
 		return super.handleMouse({
 			...event,
-			x: Math.max(0, event.x - 1),
-			width: innerWidth,
+			x: localX,
+			width: cardInnerWidth,
 		});
 	}
 
 	override render(width: number): string[] {
 		const safeWidth = Math.max(4, width);
+		const outerPad = outerMargin(safeWidth);
+		const outer = " ".repeat(outerPad);
+		const cardWidth = Math.max(4, safeWidth - outerPad * 2);
+		const cardInnerWidth = Math.max(1, cardWidth - 1);
 		const padX = safeWidth < 44 ? 1 : 2;
 		if (this.getPaddingX() !== padX) {
 			super.setPaddingX(padX);
@@ -100,23 +125,22 @@ export class OpenCodeEditor extends CustomEditor {
 		const promptBgHex = extra?.promptBg;
 		const promptBgAnsi = bgAnsiFor(theme, promptBgHex, "userMessageBg");
 		const railColor = this.isShellMode
-			? fgAnsiFor(theme, extra?.primary, "bashMode")
+			? fgAnsiFor(theme, extra?.secondary, "bashMode")
 			: fgAnsiFor(theme, extra?.primary, "borderAccent");
 		const rail = `${railColor}┃\x1b[39m`;
 		const capRail = `${railColor}╹\x1b[39m`;
 
-		const innerWidth = Math.max(1, safeWidth - 1);
-		const rawLines = super.render(innerWidth);
+		const rawLines = super.render(cardInnerWidth);
 
-		// Parse Editor.render() structure:
+		// Editor.render() layout:
 		// rawLines[0] = top border
-		// rawLines[1 .. textEnd] = visible editor lines
-		// rawLines[textEnd + 1] = bottom border
-		// rawLines[textEnd + 2 ..] = optional autocomplete lines
+		// rawLines[1 .. bottomBorderIdx - 1] = visible editor lines
+		// rawLines[bottomBorderIdx] = bottom border
+		// rawLines[bottomBorderIdx + 1 ..] = optional autocomplete lines
 		let bottomBorderIdx = rawLines.length - 1;
 		for (let i = 1; i < rawLines.length; i++) {
 			const plain = rawLines[i].replace(/\x1b\[[0-9;]*m/g, "");
-			if (/^(?:─+|.* [↑↓] \d+ more .*)$/.test(plain)) {
+			if (BORDER_LINE_RE.test(plain)) {
 				bottomBorderIdx = i;
 				break;
 			}
@@ -135,43 +159,53 @@ export class OpenCodeEditor extends CustomEditor {
 		const result: string[] = [];
 
 		// 1. Top breathing padding row inside prompt card (or scroll hint if scrolled)
-		const topPadContent = topOverflowMatch
-			? `${" ".repeat(padX)}${theme.fg("muted", topOverflowMatch[0])}`
-			: "";
-		result.push(`${rail}${paintSurfaceLine(topPadContent, promptBgAnsi, innerWidth)}`);
+		const topPadContent = topOverflowMatch ? `${" ".repeat(padX)}${theme.fg("muted", topOverflowMatch[0])}` : "";
+		result.push(`${outer}${rail}${paintSurfaceLine(topPadContent, promptBgAnsi, cardInnerWidth)}${outer}`);
 
-		// 2. Editor text lines (with placeholder when empty)
+		// 2. Editor text lines (with OpenCode v2 placeholder when empty)
 		const isEmpty = this.getText().length === 0;
-		const placeholderText = this.isShellMode ? "Run a command…" : "Ask anything…";
 		for (let i = 0; i < visibleTextLines.length; i++) {
 			let line = visibleTextLines[i];
 			if (isEmpty && i === 0) {
 				line = injectPlaceholderAfterCursor(
 					line,
-					placeholderText,
+					PROMPT_PLACEHOLDER,
 					theme,
 					extra?.textMuted,
 					padX,
-					innerWidth,
+					cardInnerWidth,
 				);
 			}
-			result.push(`${rail}${paintSurfaceLine(line, promptBgAnsi, innerWidth)}`);
+			result.push(`${outer}${rail}${paintSurfaceLine(line, promptBgAnsi, cardInnerWidth)}${outer}`);
 		}
 
-		// 3. PromptMetadataRow inside prompt card
-		const metaRow = this.renderMetadataRow(innerWidth, padX, theme, bottomOverflowMatch?.[0]);
-		result.push(`${rail}${paintSurfaceLine(metaRow, promptBgAnsi, innerWidth)}`);
+		// 3. Breathing row before metadata row (matches prompt/index.tsx paddingTop={1})
+		result.push(`${outer}${rail}${paintSurfaceLine("", promptBgAnsi, cardInnerWidth)}${outer}`);
 
-		// 4. Sleek half-block bottom cap matching OpenCode v2 (`╹▀▀▀▀▀`)
+		// 4. PromptMetadataRow inside prompt card
+		const metaRow = this.renderMetadataRow(safeWidth, cardInnerWidth, padX, theme, bottomOverflowMatch?.[0]);
+		result.push(`${outer}${rail}${paintSurfaceLine(metaRow, promptBgAnsi, cardInnerWidth)}${outer}`);
+
+		// 5. Sleek half-block bottom cap matching OpenCode v2 (`╹▀▀▀▀▀`)
 		const capFgHex = promptBgHex ?? (theme.appearance === "light" ? LIGHT_PALETTE.promptBg : DARK_PALETTE.promptBg);
 		const capFgAnsi = cachedFgAnsi(capFgHex, colorMode);
-		result.push(`${capRail}${capFgAnsi}${"▀".repeat(innerWidth)}\x1b[39m`);
+		result.push(`${outer}${capRail}${capFgAnsi}${"▀".repeat(cardInnerWidth)}\x1b[39m${outer}`);
 
-		// 5. Autocomplete panel below prompt (if open)
+		// 6. Autocomplete popup framed with outer margin + per-row left/right `┃` rails
 		if (autocompleteLines.length > 0) {
-			const menuBgAnsi = bgAnsiFor(theme, extra?.bgElement, "selectedBg");
+			const rowBgAnsi = bgAnsiFor(theme, extra?.bgElement, "userMessageBg");
+			const selectedBgAnsi = bgAnsiFor(theme, extra?.selectedBg, "selectedBg");
+			const borderRailAnsi = fgAnsiFor(theme, extra?.border, "border");
+			const focusedRailAnsi = fgAnsiFor(theme, extra?.primary, "borderAccent");
+			const acInnerWidth = Math.max(1, cardWidth - 2);
 			for (const acLine of autocompleteLines) {
-				result.push(paintSurfaceLine(acLine, menuBgAnsi, safeWidth));
+				const plain = acLine.replace(/\x1b\[[0-9;]*m/g, "");
+				const isSelected = plain.trimStart().startsWith("→");
+				const leftRail = `${isSelected ? focusedRailAnsi : borderRailAnsi}┃\x1b[39m`;
+				const rightRail = `${borderRailAnsi}┃\x1b[39m`;
+				const rowBg = isSelected ? selectedBgAnsi : rowBgAnsi;
+				const clipped = truncateToWidth(acLine, acInnerWidth, "");
+				result.push(`${outer}${leftRail}${paintSurfaceLine(clipped, rowBg, acInnerWidth)}${rightRail}${outer}`);
 			}
 		}
 
@@ -179,48 +213,67 @@ export class OpenCodeEditor extends CustomEditor {
 	}
 
 	private renderMetadataRow(
-		innerWidth: number,
+		terminalWidth: number,
+		cardInnerWidth: number,
 		padX: number,
 		theme: Theme,
 		scrollDownHint?: string,
 	): string {
 		const extra = opencodeExtra(theme);
 		const leftPad = " ".repeat(padX);
-		const room = Math.max(1, innerWidth - padX * 2);
+		const room = Math.max(1, cardInnerWidth - padX * 2);
 
 		if (this.isShellMode) {
-			const shellTag = extra
-				? styleText(theme, extra.primary, "Shell", true)
-				: theme.bold(theme.fg("bashMode", "Shell"));
-			const hint = theme.fg("muted", " · command mode");
-			const combined = visibleWidth(shellTag + hint) <= room ? shellTag + hint : shellTag;
+			const shellTag = styleText(theme, extra?.secondary, "Shell", false, "bashMode");
+			const scrollSuffix = scrollDownHint ? `  ${theme.fg("muted", scrollDownHint)}` : "";
+			const combined = scrollSuffix && visibleWidth(`${shellTag}${scrollSuffix}`) <= room
+				? `${shellTag}${scrollSuffix}`
+				: shellTag;
 			return `${leftPad}${truncateToWidth(combined, room, "…")}`;
 		}
 
 		const meta = this.getModelMeta();
 		const mutedDot = ` ${theme.fg("muted", "·")} `;
-		const agentText = styleText(theme, extra?.primary, meta.agent, false, "accent");
+		const narrow = terminalWidth < 44;
+		const agentText = narrow ? "" : styleText(theme, extra?.primary, meta.agent, false, "accent");
 		const modelText = styleText(theme, extra?.text, meta.model, false, "text");
-		const providerText = meta.provider ? ` ${theme.fg("muted", meta.provider)}` : "";
+		const providerText = narrow || !meta.provider ? "" : ` ${theme.fg("muted", meta.provider)}`;
 		const variantText = meta.variant
 			? `${mutedDot}${styleText(theme, extra?.warning, meta.variant, true, "warning")}`
 			: "";
 		const scrollSuffix = scrollDownHint ? `  ${theme.fg("muted", scrollDownHint)}` : "";
 
-		// Progressive responsive fallback matching opencode-v2 metadata.tsx
-		const candidates = [
-			`${agentText}${mutedDot}${modelText}${providerText}${variantText}${scrollSuffix}`,
-			`${agentText}${mutedDot}${modelText}${variantText}${scrollSuffix}`,
-			`${modelText}${variantText}${scrollSuffix}`,
-			`${modelText}`,
-		];
+		// Match opencode-v2 metadata.tsx promptMetadataLayout() progressive fallback
+		const candidates: string[] = [];
+		if (agentText) {
+			candidates.push(`${agentText}${mutedDot}${modelText}${providerText}${variantText}${scrollSuffix}`);
+			candidates.push(`${agentText}${mutedDot}${modelText}${variantText}${scrollSuffix}`);
+		} else {
+			candidates.push(`${modelText}${variantText}${scrollSuffix}`);
+		}
 
 		for (const candidate of candidates) {
 			if (visibleWidth(candidate) <= room) {
 				return `${leftPad}${candidate}`;
 			}
 		}
-		return `${leftPad}${truncateToWidth(modelText, room, "…")}`;
+
+		// Preserve agent + variant and middle/tail-truncate model name to fit
+		const prefix = agentText ? `${agentText}${mutedDot}` : "";
+		const suffix = `${variantText}${scrollSuffix}`;
+		const modelBudget = Math.max(4, room - visibleWidth(prefix) - visibleWidth(suffix));
+		const clippedModel = styleText(
+			theme,
+			extra?.text,
+			truncateToWidth(meta.model, modelBudget, "…").replace(/\s+…$/, "…"),
+			false,
+			"text",
+		);
+		const fitted = `${prefix}${clippedModel}${suffix}`;
+		if (visibleWidth(fitted) <= room) {
+			return `${leftPad}${fitted}`;
+		}
+		return `${leftPad}${truncateToWidth(`${prefix}${clippedModel}`, room, "…")}`;
 	}
 }
 
@@ -229,7 +282,7 @@ function styleText(
 	hex: string | undefined,
 	text: string,
 	bold = false,
-	fallback: "accent" | "text" | "warning" = "text",
+	fallback: "accent" | "text" | "warning" | "bashMode" = "text",
 ): string {
 	const colored = hex ? `${cachedFgAnsi(hex, theme.getColorMode())}${text}\x1b[39m` : theme.fg(fallback, text);
 	return bold ? theme.bold(colored) : colored;
@@ -248,7 +301,7 @@ function injectPlaceholderAfterCursor(
 	const room = Math.max(0, innerWidth - padX * 2 - (hasCursor ? 1 : 0));
 	if (room < 4) return line;
 
-	const clippedPlaceholder = truncateToWidth(placeholder, room, "…");
+	const clippedPlaceholder = truncateToWidth(placeholder, room, "…").trimEnd();
 	const styled = mutedHex
 		? `${cachedFgAnsi(mutedHex, theme.getColorMode())}${clippedPlaceholder}\x1b[39m`
 		: theme.fg("muted", clippedPlaceholder);

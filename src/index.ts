@@ -135,6 +135,7 @@ export default function opencodeUI(pi: ExtensionAPI): void {
 					getTheme: () => ctx.ui.theme,
 					location: () => locationState,
 					model: () => getModelMeta().model,
+					sessionName: () => ctx.sessionManager.getSessionName(),
 					beforeRender: () => streamDecorator?.sync(),
 				},
 				welcome,
@@ -150,27 +151,26 @@ export default function opencodeUI(pi: ExtensionAPI): void {
 				getTheme: () => ctx.ui.theme,
 				getModelMeta,
 				isWorking: () => turnStartMs !== undefined,
+				onInterruptCheck: () => {
+					if (turnStartMs !== undefined && !interruptArmed) {
+						interruptArmed = true;
+						interruptTimer = setTimeout(() => {
+							interruptArmed = false;
+							tui?.requestRender();
+						}, 5000);
+						interruptTimer.unref();
+						instance.requestRender();
+						return true;
+					}
+					disarmInterrupt();
+					return false;
+				},
 				onTextChanged: (ed) => {
 					if (header?.isWelcome && ed.getText().length > 0) {
 						header.setWelcome(false);
 					}
 				},
 			});
-			const baseEscape = nextEditor.onEscape;
-			nextEditor.onEscape = () => {
-				if (turnStartMs !== undefined && !interruptArmed) {
-					interruptArmed = true;
-					interruptTimer = setTimeout(() => {
-						interruptArmed = false;
-						tui?.requestRender();
-					}, 1500);
-					interruptTimer.unref();
-					instance.requestRender();
-					return;
-				}
-				disarmInterrupt();
-				baseEscape?.();
-			};
 			editor = nextEditor;
 			return nextEditor;
 		});

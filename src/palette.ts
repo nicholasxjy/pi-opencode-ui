@@ -13,15 +13,25 @@ import {
 
 export const OPENCODE_THEME_NAMES = ["opencode-dark", "opencode-light"] as const;
 
+export function outerMargin(width: number): number {
+	return width < 44 ? 1 : 2;
+}
+
+export function contentIndent(width: number): number {
+	return width < 44 ? 2 : 3;
+}
+
 export interface OpenCodeExtraPalette {
 	readonly bgBase: string;
 	readonly bgPanel: string;
 	readonly bgElement: string;
 	readonly bgHigh: string;
 	readonly promptBg: string;
+	readonly selectedBg: string;
 	readonly primary: string;
 	readonly secondary: string;
 	readonly accent: string;
+	readonly orange: string;
 	readonly text: string;
 	readonly textMuted: string;
 	readonly dim: string;
@@ -33,6 +43,8 @@ export interface OpenCodeExtraPalette {
 	readonly info: string;
 	readonly diffAdded: string;
 	readonly diffRemoved: string;
+	readonly diffHighlightAdded: string;
+	readonly diffHighlightRemoved: string;
 	readonly diffContext: string;
 	readonly diffAddedBg: string;
 	readonly diffRemovedBg: string;
@@ -43,61 +55,69 @@ export interface OpenCodeExtraPalette {
 }
 
 export const DARK_PALETTE: OpenCodeExtraPalette = {
-	bgBase: "#0a0a0a",
+	bgBase: "#080808",
 	bgPanel: "#141414",
-	bgElement: "#1e1e1e",
-	bgHigh: "#282828",
-	promptBg: "#121212",
-	primary: "#fab283",
-	secondary: "#5c9cf5",
+	bgElement: "#202020",
+	bgHigh: "#303030",
+	promptBg: "#202020",
+	selectedBg: "#23344b",
+	primary: "#7699fe",
+	secondary: "#a383e2",
 	accent: "#9d7cd8",
+	orange: "#fab283",
 	text: "#eeeeee",
 	textMuted: "#808080",
 	dim: "#686868",
 	border: "#666666",
-	borderSubtle: "#5f5f5f",
+	borderSubtle: "#444444",
 	success: "#7fd88f",
-	error: "#e06c75",
+	error: "#ef6c6c",
 	warning: "#f5a742",
 	info: "#56b6c2",
 	diffAdded: "#4fd6be",
 	diffRemoved: "#f27c88",
+	diffHighlightAdded: "#b8db87",
+	diffHighlightRemoved: "#e26a75",
 	diffContext: "#828bb8",
 	diffAddedBg: "#20303b",
 	diffRemovedBg: "#37222c",
 	diffLineNumber: "#8f8f8f",
 	diffAddedLineNumberBg: "#1b2b34",
 	diffRemovedLineNumberBg: "#2d1f26",
-	selectionFg: "#0a0a0a",
+	selectionFg: "#ffffff",
 };
 
 export const LIGHT_PALETTE: OpenCodeExtraPalette = {
 	bgBase: "#ffffff",
-	bgPanel: "#fafafa",
-	bgElement: "#f5f5f5",
-	bgHigh: "#ebebeb",
-	promptBg: "#f5f5f5",
-	primary: "#226bcc",
+	bgPanel: "#f2f2f2",
+	bgElement: "#eeeeee",
+	bgHigh: "#e6e6e6",
+	promptBg: "#eeeeee",
+	selectedBg: "#d3ddf8",
+	primary: "#2066c4",
 	secondary: "#6b47a7",
 	accent: "#9a5c00",
+	orange: "#2066c4",
 	text: "#1a1a1a",
 	textMuted: "#666666",
 	dim: "#757575",
 	border: "#8a8a8a",
-	borderSubtle: "#949494",
+	borderSubtle: "#b8b8b8",
 	success: "#1a783b",
 	error: "#c20f26",
 	warning: "#9a5c00",
 	info: "#077786",
 	diffAdded: "#145c48",
 	diffRemoved: "#a32238",
+	diffHighlightAdded: "#145c48",
+	diffHighlightRemoved: "#c20f26",
 	diffContext: "#4f6594",
 	diffAddedBg: "#d5e5d5",
 	diffRemovedBg: "#f7d8db",
 	diffLineNumber: "#595959",
 	diffAddedLineNumberBg: "#c5d5c5",
 	diffRemovedLineNumberBg: "#e7c8cb",
-	selectionFg: "#ffffff",
+	selectionFg: "#101010",
 };
 
 const parsedColorCache = new Map<string, Color>();

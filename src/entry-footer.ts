@@ -1,6 +1,6 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, truncateToWidth } from "@earendil-works/pi-tui";
-import { cachedFgAnsi, fgAnsiFor, opencodeExtra, themeCacheKey } from "./palette.ts";
+import { cachedFgAnsi, contentIndent, fgAnsiFor, opencodeExtra, outerMargin, themeCacheKey } from "./palette.ts";
 
 export interface TurnFooterData {
 	agent: string;
@@ -43,7 +43,8 @@ export class TurnFooterComponent implements Component {
 
 		const extra = opencodeExtra(theme);
 		const colorMode = theme.getColorMode();
-		const pad = " ".repeat(safeWidth < 44 ? 1 : 3);
+		const outerPad = outerMargin(safeWidth);
+		const pad = " ".repeat(outerPad + contentIndent(safeWidth));
 		const agentAnsi = this.data.aborted
 			? fgAnsiFor(theme, extra?.textMuted, "muted")
 			: extra
@@ -54,14 +55,15 @@ export class TurnFooterComponent implements Component {
 		if (safeWidth >= 28 && this.data.model) {
 			parts.push(`${mutedAnsi}· ${this.data.model}\x1b[39m`);
 		}
-		if (safeWidth >= 36) {
+		if (this.data.durationMs > 0 && (safeWidth < 28 || safeWidth >= 36)) {
 			parts.push(`${mutedAnsi}· ${formatTurnDuration(this.data.durationMs)}\x1b[39m`);
 		}
 		if (this.data.aborted) {
 			parts.push(`${mutedAnsi}· interrupted\x1b[39m`);
 		}
 
-		const lines = [truncateToWidth(`${pad}${parts.join(" ")}`, safeWidth, "…")];
+		const maxWidth = Math.max(1, safeWidth - outerPad);
+		const lines = [truncateToWidth(`${pad}${parts.join(" ")}`, maxWidth, "…")];
 		this.cache = { width: safeWidth, themeKey, lines };
 		return lines;
 	}

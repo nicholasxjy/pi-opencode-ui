@@ -75,7 +75,13 @@ function assertLineSgrInvariants(line: string, width: number, expectSurfaceBgAft
 
 	// Strip leading OSC 133 zone markers before inspecting SGR state
 	const noOsc = line.replace(/^\x1b\]133;[ABC](?:\x07|\x1b\\)/g, "");
-	const slice = expectSurfaceBgAfterRail && noOsc.includes("┃") ? noOsc.slice(noOsc.indexOf("┃") + 1) : noOsc;
+	let slice = noOsc;
+	if (expectSurfaceBgAfterRail && noOsc.includes("┃")) {
+		const afterLeft = noOsc.slice(noOsc.indexOf("┃") + 1);
+		// Trim trailing outer margin spaces and optional right `┃` rail (e.g. autocomplete popup)
+		const lastReset = afterLeft.lastIndexOf("\x1b[49m");
+		slice = lastReset !== -1 ? afterLeft.slice(0, lastReset + 5) : afterLeft;
+	}
 
 	let activeBg: string | null = null;
 	const sgrRe = /\x1b\[([0-9;]*)m/g;
@@ -200,7 +206,9 @@ describe("VT invariants, IME cursor accuracy & dark/light golden snapshots", () 
 				const editComp = editRenderer.renderResult!(
 					{
 						content: [{ type: "text", text: "Edited src/editor.ts" }],
-						details: { diff: "@@ -1,3 +1,3 @@\n-const a = 1;\n+const a = 2; // 中文🎉\n export { a };" },
+						details: {
+							diff: " 11  export const x = 1;\n-12 const a = 1;\n+12 const a = 2; // 中文🎉\n 13 export { a };",
+						},
 					},
 					{ expanded: false, isPartial: false },
 					theme,
@@ -244,6 +252,14 @@ describe("VT invariants, IME cursor accuracy & dark/light golden snapshots", () 
 					isShellMode: () => false,
 					interruptArmed: () => false,
 				});
+				const workingFooter = new OpenCodeFooter(tui, makeMockFooterData(), {
+					ctx: makeMockCtx(theme),
+					getTheme: () => theme,
+					keys: () => kb,
+					working: () => true,
+					isShellMode: () => false,
+					interruptArmed: () => false,
+				});
 				const turnFooter = new TurnFooterComponent(
 					{ agent: "Build", model: "Claude Sonnet 4.5", durationMs: 1400, aborted: false },
 					() => theme,
@@ -255,18 +271,20 @@ describe("VT invariants, IME cursor accuracy & dark/light golden snapshots", () 
 				const editLines = editComp.render(width);
 				const editorLines = editor.render(width);
 				const footerLines = footer.render(width);
+				const workingFooterLines = workingFooter.render(width);
 				const turnFooterLines = turnFooter.render(width);
 
 				for (const l of headerLines) assertLineSgrInvariants(l, width, false);
 				for (const l of userLines) assertLineSgrInvariants(l, width, true);
 				for (const l of assistantLines) assertLineSgrInvariants(l, width, false);
 				for (const l of editLines) assertLineSgrInvariants(l, width, true);
-				// Editor has top pad + text lines + metadata row inside surface, followed by bottom half-block cap
+				// Editor has top pad + text lines + metadata top pad + metadata row inside surface, followed by bottom half-block cap
 				const capIndex = editorLines.findIndex((l) => l.includes("╹"));
-				assert.ok(capIndex >= 3, "Editor must render bottom cap");
+				assert.ok(capIndex >= 4, "Editor must render bottom cap after metadata breathing row");
 				for (let i = 0; i < capIndex; i++) assertLineSgrInvariants(editorLines[i], width, true);
 				assertLineSgrInvariants(editorLines[capIndex], width, false);
 				for (const l of footerLines) assertLineSgrInvariants(l, width, false);
+				for (const l of workingFooterLines) assertLineSgrInvariants(l, width, false);
 				for (const l of turnFooterLines) assertLineSgrInvariants(l, width, false);
 
 				// Feed all lines as CRLF into real @xterm/headless and assert zero extra wrapped rows!
@@ -278,6 +296,7 @@ describe("VT invariants, IME cursor accuracy & dark/light golden snapshots", () 
 					...turnFooterLines,
 					...editorLines,
 					...footerLines,
+					...workingFooterLines,
 				];
 				const xterm = await writeToXterm(width, allLines.length + 4, allLines.join("\r\n"));
 				const buf = xterm.buffer.active;
@@ -288,6 +307,7 @@ describe("VT invariants, IME cursor accuracy & dark/light golden snapshots", () 
 				}
 				xterm.dispose();
 				footer.dispose();
+				workingFooter.dispose();
 			});
 		}
 
@@ -306,10 +326,11 @@ describe("VT invariants, IME cursor accuracy & dark/light golden snapshots", () 
 			});
 			editor.focused = true;
 			const editorPlain = editor.render(80).map((l) => l.replace(/\x1b\[[0-9;]*m|\x1b_pi:[^\x07]*\x07/g, ""));
-			assert.ok(editorPlain[0].startsWith("┃"));
-			assert.match(editorPlain[1], /^┃\s+Ask anything…/);
-			assert.match(editorPlain[2], /^┃\s+Build · Claude Sonnet 4\.5 anthropic · high/);
-			assert.ok(editorPlain[3].startsWith("╹" + "▀".repeat(79)));
+			assert.ok(editorPlain[0].startsWith("  ┃"));
+			assert.match(editorPlain[1], /^  ┃\s+Ask anything…/);
+			assert.match(editorPlain[2], /^  ┃\s+$/);
+			assert.match(editorPlain[3], /^  ┃\s+Build · Claude Sonnet 4\.5 anthropic · high/);
+			assert.ok(editorPlain[4].startsWith("  ╹" + "▀".repeat(75) + "  "));
 
 			const footer = new OpenCodeFooter(tui, makeMockFooterData("v2"), {
 				ctx: makeMockCtx(theme),
@@ -321,10 +342,10 @@ describe("VT invariants, IME cursor accuracy & dark/light golden snapshots", () 
 			});
 			const footerPlain = footer.render(80).map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
 			assert.equal(footerPlain.length, 1);
-			assert.equal(visibleWidth(footerPlain[0]), 80);
-			assert.ok(footerPlain[0].includes("~/Projects/pi-opencode-ui:v2"));
-			assert.ok(footerPlain[0].includes("48k (24%)"));
-			assert.ok(footerPlain[0].includes("$0.142"));
+			assert.equal(visibleWidth(footerPlain[0]), 78);
+			assert.ok(footerPlain[0].includes("  ~/Projects/pi-opencode-ui"));
+			assert.ok(footerPlain[0].includes("48.2K (24%)"));
+			assert.ok(footerPlain[0].includes("$0.14"));
 			footer.dispose();
 		});
 	}
@@ -364,28 +385,28 @@ describe("VT invariants, IME cursor accuracy & dark/light golden snapshots", () 
 				xterm.write(chunk, () => resolve());
 			});
 
-		// Case 1: ASCII + CJK double-width ("ab中文" => width 2 + 4 = 6, left rail 1 + padX 2 => col 1 + 2 + 6 = 9)
+		// Case 1: ASCII + CJK double-width ("ab中文" => width 2 + 4 = 6, outer 2 + rail 1 + padX 2 => col 5 + 6 = 11)
 		editor.setText("ab中文");
 		(tui as unknown as { doRender(): void }).doRender();
 		await feedXterm(term.writes.splice(0).join(""));
 		assert.equal(xterm.buffer.active.cursorY, 1, "Single line cursor should be on row 1 (after top pad row 0)");
-		assert.equal(xterm.buffer.active.cursorX, 9, "Cursor X must equal rail(1) + padX(2) + visibleWidth('ab中文')(6) = 9");
+		assert.equal(xterm.buffer.active.cursorX, 11, "Cursor X must equal outer(2) + rail(1) + padX(2) + visibleWidth('ab中文')(6) = 11");
 
-		// Case 2: Multiline ("line1\n中") => row 2, col 1 + 2 + 2 = 5
+		// Case 2: Multiline ("line1\n中") => row 2, col 2 + 1 + 2 + 2 = 7
 		editor.setText("line1\n中");
 		(tui as unknown as { doRender(): void }).doRender();
 		await feedXterm(term.writes.splice(0).join(""));
 		assert.equal(xterm.buffer.active.cursorY, 2);
-		assert.equal(xterm.buffer.active.cursorX, 5);
+		assert.equal(xterm.buffer.active.cursorX, 7);
 
-		// Case 3: Open autocomplete on "/open" (col 1 + 2 + 5 = 8, row 1)
+		// Case 3: Open autocomplete on "/open" (col 2 + 1 + 2 + 5 = 10, row 1)
 		editor.setText("");
 		editor.handleInput("/open");
 		await new Promise((r) => setTimeout(r, 40));
 		(tui as unknown as { doRender(): void }).doRender();
 		await feedXterm(term.writes.splice(0).join(""));
 		assert.equal(xterm.buffer.active.cursorY, 1);
-		assert.equal(xterm.buffer.active.cursorX, 8);
+		assert.equal(xterm.buffer.active.cursorX, 10);
 		xterm.dispose();
 
 		tui.stop();

@@ -7,9 +7,13 @@ import type {
 	Theme,
 } from "@earendil-works/pi-coding-agent";
 import { type Component, truncateToWidth, type TUI, visibleWidth } from "@earendil-works/pi-tui";
-import { cachedFgAnsi, opencodeExtra, themeCacheKey } from "./palette.ts";
+import { cachedFgAnsi, opencodeExtra, outerMargin, themeCacheKey } from "./palette.ts";
+import { KNIGHT_RIDER_FRAME_COUNT, renderKnightRiderFrame } from "./spinner.ts";
 
-const SPINNER_FRAMES = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█", "▇", "▆", "▅", "▄", "▃", "▂"] as const;
+const USD_FORMATTER = new Intl.NumberFormat("en-US", {
+	style: "currency",
+	currency: "USD",
+});
 
 export function formatCwd(cwd: string, home: string | undefined): string {
 	if (!home) return cwd;
@@ -23,11 +27,21 @@ export function formatCwd(cwd: string, home: string | undefined): string {
 	return cwd;
 }
 
+/**
+ * Matches OpenCode v2 `Locale.number` (`packages/tui/src/util/locale.ts`):
+ * - `< 1000` -> exact integer
+ * - `>= 1000 && < 999950` -> `48.2K`
+ * - `>= 999950` -> `1.2M`
+ */
 export function formatTokens(count: number): string {
-	if (count < 1000) return String(count);
-	if (count < 10_000) return `${(count / 1000).toFixed(1)}k`;
-	if (count < 1_000_000) return `${Math.round(count / 1000)}k`;
-	return `${(count / 1_000_000).toFixed(1)}M`;
+	if (count >= 999_950) return `${(count / 1_000_000).toFixed(1)}M`;
+	if (count >= 1000) return `${(count / 1000).toFixed(1)}K`;
+	return String(count);
+}
+
+export function formatCost(cost: number): string {
+	if (cost > 0 && cost < 0.005) return `$${cost.toFixed(3)}`;
+	return USD_FORMATTER.format(cost);
 }
 
 function middleTruncate(text: string, maxWidth: number): string {
@@ -105,13 +119,14 @@ export class OpenCodeFooter implements Component {
 	private syncSpinner(working: boolean): void {
 		if (working && !this.spinnerTimer) {
 			this.spinnerTimer = setInterval(() => {
-				this.spinnerFrame = (this.spinnerFrame + 1) % SPINNER_FRAMES.length;
+				this.spinnerFrame = (this.spinnerFrame + 1) % KNIGHT_RIDER_FRAME_COUNT;
 				this.tui.requestRender();
-			}, 90);
+			}, 50);
 			this.spinnerTimer.unref();
 		} else if (!working && this.spinnerTimer) {
 			clearInterval(this.spinnerTimer);
 			this.spinnerTimer = undefined;
+			this.spinnerFrame = 0;
 		}
 	}
 
@@ -207,38 +222,51 @@ export class OpenCodeFooter implements Component {
 	): readonly string[] {
 		const extra = opencodeExtra(theme);
 		const colorMode = theme.getColorMode();
+		const outerPad = outerMargin(width);
+		const outer = " ".repeat(outerPad);
+		const innerWidth = Math.max(1, width - outerPad * 2);
+
 		const muted = (s: string) =>
 			extra ? `${cachedFgAnsi(extra.textMuted, colorMode)}${s}\x1b[39m` : theme.fg("muted", s);
 		const baseText = (s: string) =>
 			extra ? `${cachedFgAnsi(extra.text, colorMode)}${s}\x1b[39m` : theme.fg("text", s);
 
-		// Build right-side status segments according to user-approved priority:
+		// Build right-side status segments according to OpenCode v2 & priority:
 		// Context tokens/% > Cost > Key hints > Git branch
 		const contextText = formatContextPart(state.tokens, state.percent, theme);
-		const costText = state.cost > 0 ? muted(`$${state.cost.toFixed(3)}`) : undefined;
+		const costText = state.cost > 0 ? muted(formatCost(state.cost)) : undefined;
 		const keyHintText = buildShortcutHint(this.options.keys(), baseText, muted);
 
-		const rightCandidates: string[] = [];
-		const fullParts = [contextText, costText, keyHintText].filter(Boolean) as string[];
-		if (fullParts.length > 0) rightCandidates.push(fullParts.join(muted(" · ")));
-		const noHintParts = [contextText, costText].filter(Boolean) as string[];
-		if (noHintParts.length > 0) rightCandidates.push(noHintParts.join(muted(" · ")));
-		if (contextText) rightCandidates.push(contextText);
+		let rightCandidates: string[] = [];
+		if (state.shellMode) {
+			const label = width < 44 ? "shell" : "exit shell mode";
+			rightCandidates = [`${baseText("esc")} ${muted(label)}`];
+		} else if (state.armed && width < 80) {
+			// Match prompt/index.tsx: showDetails = store.interrupt === 0 || dimensions().width >= 80
+			rightCandidates = [];
+		} else {
+			const usageParts = [contextText, costText].filter(Boolean) as string[];
+			const usageText = usageParts.join(muted(" · "));
+			if (usageText) {
+				if (keyHintText) rightCandidates.push(`${usageText}  ${keyHintText}`);
+				rightCandidates.push(usageText);
+				if (contextText && costText) rightCandidates.push(contextText);
+			} else if (width >= 44 && keyHintText) {
+				rightCandidates.push(keyHintText);
+			}
+		}
 
 		// Build left-side candidates
 		let leftText = "";
 		let leftTextNoBranch = "";
-		if (state.shellMode) {
-			const label = width < 44 ? "shell" : "exit shell mode";
-			leftText = `${baseText("esc")} ${muted(label)}`;
-			leftTextNoBranch = leftText;
-		} else if (state.working) {
-			const glyph = SPINNER_FRAMES[this.spinnerFrame];
-			const spinner = extra ? `${cachedFgAnsi(extra.primary, colorMode)}${glyph}\x1b[39m` : theme.fg("accent", glyph);
+		if (state.working) {
+			const spinner = renderKnightRiderFrame(this.spinnerFrame, theme);
 			const hint = state.armed
-				? theme.fg("warning", "Press esc again to interrupt")
+				? extra
+					? `${cachedFgAnsi(extra.warning, colorMode)}esc again to interrupt\x1b[39m`
+					: theme.fg("warning", "esc again to interrupt")
 				: `${baseText("esc")} ${muted("interrupt")}`;
-			leftText = `${spinner} ${hint}`;
+			leftText = ` ${spinner} ${hint}`;
 			leftTextNoBranch = leftText;
 		} else {
 			const cwd = formatCwd(this.options.ctx.cwd, process.env.HOME || process.env.USERPROFILE);
@@ -246,38 +274,49 @@ export class OpenCodeFooter implements Component {
 			leftText = state.branch ? muted(`${cwd}:${state.branch}`) : leftTextNoBranch;
 		}
 
-		let line1 = "";
+		let innerLine = "";
 		let matched = false;
-		// Try combinations preserving Context > Cost > Hints > Branch
-		for (const right of rightCandidates) {
-			for (const left of [leftText, leftTextNoBranch]) {
-				const lw = visibleWidth(left);
-				const rw = visibleWidth(right);
-				if (lw + 2 + rw <= width) {
-					line1 = `${left}${" ".repeat(width - lw - rw)}${right}`;
-					matched = true;
-					break;
+		if (rightCandidates.length === 0) {
+			const lw = visibleWidth(leftText);
+			innerLine =
+				lw <= innerWidth
+					? leftText
+					: visibleWidth(leftTextNoBranch) <= innerWidth
+						? leftTextNoBranch
+						: muted(middleTruncate(stripAnsiForTruncate(leftTextNoBranch), innerWidth));
+			matched = true;
+		} else {
+			for (const right of rightCandidates) {
+				for (const left of [leftText, leftTextNoBranch]) {
+					const lw = visibleWidth(left);
+					const rw = visibleWidth(right);
+					if (lw + 2 + rw <= innerWidth) {
+						innerLine = `${left}${" ".repeat(innerWidth - lw - rw)}${right}`;
+						matched = true;
+						break;
+					}
 				}
+				if (matched) break;
 			}
-			if (matched) break;
 		}
 
 		if (!matched) {
-			// Narrow terminal fallback: keep highest-priority right (Context) and middle-truncate left
 			const topRight = rightCandidates.at(-1) ?? "";
 			const rw = visibleWidth(topRight);
-			if (topRight && rw + 4 <= width) {
-				const maxLeft = width - rw - 2;
+			if (topRight && rw + 4 <= innerWidth) {
+				const maxLeft = innerWidth - rw - 2;
 				const plainLeft = stripAnsiForTruncate(leftTextNoBranch);
 				const clippedLeft = muted(middleTruncate(plainLeft, maxLeft));
-				const pad = " ".repeat(Math.max(2, width - visibleWidth(clippedLeft) - rw));
-				line1 = truncateToWidth(`${clippedLeft}${pad}${topRight}`, width, "");
+				const pad = " ".repeat(Math.max(2, innerWidth - visibleWidth(clippedLeft) - rw));
+				innerLine = truncateToWidth(`${clippedLeft}${pad}${topRight}`, innerWidth, "");
 			} else {
-				line1 = truncateToWidth(topRight || leftTextNoBranch, width, "…");
+				innerLine = truncateToWidth(topRight || leftTextNoBranch, innerWidth, "…");
 			}
 		}
 
-		const out = [line1];
+		const line1 = `${outer}${innerLine}`;
+		const out = [visibleWidth(line1) <= width ? line1 : truncateToWidth(line1, width, "")];
+
 		if (state.extStatuses.size > 0) {
 			const statusLine = Array.from(state.extStatuses.entries())
 				.sort(([a], [b]) => a.localeCompare(b))
@@ -285,7 +324,7 @@ export class OpenCodeFooter implements Component {
 				.filter(Boolean)
 				.join("  ");
 			if (statusLine) {
-				out.push(truncateToWidth(muted(statusLine), width, "…"));
+				out.push(`${outer}${truncateToWidth(muted(statusLine), innerWidth, "…")}`);
 			}
 		}
 		return out;
@@ -308,13 +347,13 @@ function buildShortcutHint(
 	baseText: (s: string) => string,
 	muted: (s: string) => string,
 ): string | undefined {
-	if (!keys) return `${baseText("ctrl+l")} ${muted("model")} · ${baseText("ctrl+o")} ${muted("tools")}`;
+	if (!keys) return `${baseText("ctrl+l")} ${muted("model")}  ${baseText("ctrl+o")} ${muted("tools")}`;
 	const modelKey = keys.getKeys("app.model.select")[0];
 	const toolsKey = keys.getKeys("app.tools.expand")[0];
 	const parts: string[] = [];
 	if (modelKey) parts.push(`${baseText(modelKey)} ${muted("model")}`);
 	if (toolsKey) parts.push(`${baseText(toolsKey)} ${muted("tools")}`);
-	return parts.length > 0 ? parts.join(muted(" · ")) : undefined;
+	return parts.length > 0 ? parts.join("  ") : undefined;
 }
 
 function stripAnsiForTruncate(text: string): string {

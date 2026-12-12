@@ -9,7 +9,15 @@ import {
 	type TUI,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import { cachedFgAnsi, DARK_PALETTE, LIGHT_PALETTE, opencodeExtra, themeCacheKey } from "./palette.ts";
+import {
+	cachedFgAnsi,
+	contentIndent,
+	DARK_PALETTE,
+	LIGHT_PALETTE,
+	opencodeExtra,
+	outerMargin,
+	themeCacheKey,
+} from "./palette.ts";
 
 // Exact ASCII block logo glyphs from anomalyco/opencode (packages/tui/src/logo.ts)
 const LOGO_LEFT = [
@@ -27,8 +35,8 @@ const LOGO_RIGHT = [
 ] as const;
 
 const COMPACT_RIGHT = [
-	"█▀▀▀",
-	"█___",
+	"█▀▀█",
+	"█__█",
 	"▀▀▀▀",
 ] as const;
 
@@ -38,17 +46,11 @@ function renderLogoGlyphLine(line: string, fgHex: string, bgBaseHex: string, the
 	const bgRgb = parseColor(bgBaseHex);
 	const shadowRgb = mixColors(bgRgb, fgRgb, 0.25);
 	const fgAnsi = cachedFgAnsi(fgHex, mode);
-	const shadowFgAnsi = styleTextWithAnsi("", undefined, undefined, {});
-	void shadowFgAnsi;
 	const shadowBg = backgroundAnsi(shadowRgb, mode);
-	const shadowFg = styleTextWithAnsi("▀", undefined, undefined, {}).startsWith("")
-		? ""
-		: "";
-	void shadowFg;
 	const parts: string[] = [];
 	for (const ch of line) {
 		if (ch === "_") {
-			parts.push(`${shadowBg} \x1b[49m`);
+			parts.push(styleTextWithAnsi(" ", fgAnsi, shadowBg, { bold }));
 		} else if (ch === "^") {
 			parts.push(styleTextWithAnsi("▀", fgAnsi, shadowBg, { bold }));
 		} else if (ch === "~") {
@@ -83,6 +85,7 @@ export interface OpenCodeHeaderOptions {
 	getTheme: () => Theme;
 	location: () => { directory: string; branch: string };
 	model: () => string;
+	sessionName?: () => string | undefined;
 	beforeRender?: () => void;
 }
 
@@ -96,6 +99,7 @@ export class OpenCodeHeader implements Component {
 		welcome: boolean;
 		themeKey: string;
 		locationKey: string;
+		sessionKey: string;
 		lines: readonly string[];
 	};
 
@@ -128,6 +132,7 @@ export class OpenCodeHeader implements Component {
 		const themeKey = themeCacheKey(theme);
 		const loc = this.options.location();
 		const locKey = `${loc.directory}:${loc.branch}`;
+		const sessionName = this.options.sessionName?.()?.trim() ?? "";
 
 		if (
 			this.cache &&
@@ -135,43 +140,31 @@ export class OpenCodeHeader implements Component {
 			this.cache.rows === rows &&
 			this.cache.welcome === this.welcome &&
 			this.cache.themeKey === themeKey &&
-			this.cache.locationKey === locKey
+			this.cache.locationKey === locKey &&
+			this.cache.sessionKey === sessionName
 		) {
 			return this.cache.lines;
 		}
 
-		const lines = this.buildLines(safeWidth, rows, theme, loc);
+		const lines = this.buildLines(safeWidth, rows, theme, sessionName);
 		this.cache = {
 			width: safeWidth,
 			rows,
 			welcome: this.welcome,
 			themeKey,
 			locationKey: locKey,
+			sessionKey: sessionName,
 			lines,
 		};
 		return lines;
 	}
 
-	private buildLines(
-		width: number,
-		rows: number,
-		theme: Theme,
-		loc: { directory: string; branch: string },
-	): readonly string[] {
+	private buildLines(width: number, rows: number, theme: Theme, sessionName: string): readonly string[] {
 		if (!this.welcome) {
-			// Minimal breathing header in active sessions (matches OpenCode v2 clean top edge)
-			const branch = loc.branch ? `:${loc.branch}` : "";
-			const left = theme.fg("dim", "opencode");
-			const right = loc.directory ? theme.fg("dim", `${loc.directory}${branch}`) : "";
-			if (!right || width < 36) return [truncateToWidth(left, width, "…")];
-			const gap = width - visibleWidth(left) - visibleWidth(right);
-			if (gap < 2) {
-				const maxRight = Math.max(8, width - visibleWidth(left) - 2);
-				const clippedRight = truncateToWidth(right, maxRight, "…");
-				const pad = " ".repeat(Math.max(2, width - visibleWidth(left) - visibleWidth(clippedRight)));
-				return [truncateToWidth(`${left}${pad}${clippedRight}`, width, "")];
-			}
-			return [truncateToWidth(`${left}${" ".repeat(gap)}${right}`, width, "")];
+			if (!sessionName) return [];
+			const indent = " ".repeat(outerMargin(width) + contentIndent(width));
+			const maxRoom = Math.max(1, width - indent.length - outerMargin(width));
+			return [`${indent}${theme.fg("muted", truncateToWidth(sessionName, maxRoom, "…"))}`];
 		}
 
 		if (rows < 12) {

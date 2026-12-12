@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
 	AssistantMessageComponent,
+	BashExecutionComponent,
 	type ExtensionAPI,
 	type ExtensionContext,
 	getMarkdownTheme,
 	initTheme,
 	type Theme,
+	ToolExecutionComponent,
 	UserMessageComponent,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -86,7 +88,12 @@ describe("Components, interactions, and lifecycle restoration", () => {
 		editor.setText("!git status");
 		assert.equal(editor.isShellMode, true);
 		const shellPlain = editor.render(80).map(stripAnsi).join("\n");
-		assert.ok(shellPlain.includes("Shell · command mode"));
+		assert.match(shellPlain, /┃\s+Shell\s+┃|┃\s+Shell/);
+
+		// Esc exits shell mode when not working
+		editor.handleInput("\x1b");
+		assert.equal(editor.isShellMode, false);
+		assert.equal(editor.getText(), "git status");
 
 		// Runtime theme switch invalidates and re-renders cleanly
 		currentTheme = lightTheme;
@@ -129,9 +136,43 @@ describe("Components, interactions, and lifecycle restoration", () => {
 		assert.equal(editor.isShowingAutocomplete(), false);
 	});
 
-	it("OpenCodeFooter respects narrow width priority (Context > Cost > Key hints > Branch)", () => {
+	it("OpenCodeEditor arms Esc interrupt on first press and forwards on second press", () => {
 		const tui = new TuiMainScreen(new DummyTerminal());
 		const kb = makeKeybindings();
+		let armed = false;
+		let hostAborted = 0;
+		const editor = new OpenCodeEditor(tui, makeEditorTheme(), kb, {
+			getTheme: () => darkTheme,
+			getModelMeta: () => ({ agent: "Build", model: "Claude Sonnet 4.5", provider: "anthropic" }),
+			isWorking: () => true,
+			onInterruptCheck: () => {
+				if (!armed) {
+					armed = true;
+					return true;
+				}
+				armed = false;
+				return false;
+			},
+		});
+		editor.onEscape = () => {
+			hostAborted++;
+		};
+
+		editor.handleInput("\x1b");
+		assert.equal(armed, true, "First Esc while working must arm interrupt");
+		assert.equal(hostAborted, 0, "First Esc must NOT abort immediately");
+
+		editor.handleInput("\x1b");
+		assert.equal(armed, false);
+		assert.equal(hostAborted, 1, "Second Esc must invoke host onEscape abort handler");
+	});
+
+	it("OpenCodeFooter respects narrow width priority, Knight Rider spinner, and shell mode right hint", () => {
+		const tui = new TuiMainScreen(new DummyTerminal());
+		const kb = makeKeybindings();
+		let isWorking = false;
+		let isShell = false;
+		let armed = false;
 		const footer = new OpenCodeFooter(
 			tui,
 			{
@@ -151,24 +192,39 @@ describe("Components, interactions, and lifecycle restoration", () => {
 				} as unknown as ConstructorParameters<typeof OpenCodeFooter>[2]["ctx"],
 				getTheme: () => darkTheme,
 				keys: () => kb,
-				working: () => false,
-				isShellMode: () => false,
-				interruptArmed: () => false,
+				working: () => isWorking,
+				isShellMode: () => isShell,
+				interruptArmed: () => armed,
 			},
 		);
 
 		const narrow = stripAnsi(footer.render(52)[0]);
-		assert.ok(narrow.includes("48k (24%)"), "Highest-priority Context must survive at 52 cols");
+		assert.ok(narrow.includes("48.2K (24%)"), "Highest-priority Context must survive at 52 cols");
 		assert.ok(!narrow.includes("feat/very-long-feature-branch-name"), "Branch should be dropped first on narrow terminal");
 
 		const wide = stripAnsi(footer.render(140)[0]);
 		assert.ok(wide.includes("feat/very-long-feature-branch-name"));
-		assert.ok(wide.includes("$0.142"));
-		assert.ok(wide.includes("48k (24%)"));
+		assert.ok(wide.includes("$0.14"));
+		assert.ok(wide.includes("48.2K (24%)"));
+
+		isShell = true;
+		const shellLine = stripAnsi(footer.render(100)[0]);
+		assert.ok(shellLine.includes("feat/very-long-feature-branch-name"));
+		assert.ok(shellLine.includes("esc exit shell mode"));
+
+		isShell = false;
+		isWorking = true;
+		const workingLine = stripAnsi(footer.render(100)[0]);
+		assert.ok(/[■⬝]{8}/.test(workingLine), "Working footer must render 8-cell Knight Rider spinner");
+		assert.ok(workingLine.includes("esc interrupt"));
+
+		armed = true;
+		const armedLine = stripAnsi(footer.render(100)[0]);
+		assert.ok(armedLine.includes("esc again to interrupt"));
 		footer.dispose();
 	});
 
-	it("resolveToolRenderer handles expand/collapse, error states, and preserves downstream plugin renderers", () => {
+	it("resolveToolRenderer handles expand/collapse, avoids double rendering in ToolExecutionComponent, and preserves downstream renderers", () => {
 		let downstreamCalled = false;
 		const downstream = resolveToolRenderer(
 			"custom_mcp_tool",
@@ -213,7 +269,8 @@ describe("Components, interactions, and lifecycle restoration", () => {
 			ctxBase,
 		);
 		const collapsedText = collapsedComp.render(80).map(stripAnsi).join("\n");
-		assert.ok(collapsedText.includes("(+16 more lines, ctrl+o to expand)"));
+		assert.ok(collapsedText.includes("(31 earlier lines, ctrl+o to expand)"));
+		assert.ok(collapsedText.includes("line 40"));
 
 		const expandedComp = bash.renderResult!(
 			{ content: [{ type: "text", text: longOutput }], details: undefined },
@@ -222,14 +279,35 @@ describe("Components, interactions, and lifecycle restoration", () => {
 			{ ...ctxBase, lastComponent: collapsedComp, expanded: true },
 		);
 		const expandedText = expandedComp.render(80).map(stripAnsi).join("\n");
+		assert.ok(expandedText.includes("line 1"));
 		assert.ok(expandedText.includes("line 40"));
 		assert.ok(!expandedText.includes("ctrl+o to expand"));
+
+		// End-to-end ToolExecutionComponent regression check: renderCall + renderResult must render ONCE
+		const tui = new TuiMainScreen(new DummyTerminal());
+		const execComp = new ToolExecutionComponent(
+			"bash",
+			"tc-1",
+			{ command: "echo hello-once" },
+			{},
+			bash,
+			tui,
+			"/tmp",
+		);
+		execComp.markExecutionStarted();
+		execComp.updateResult({ content: [{ type: "text", text: "hello-once" }], isError: false }, false);
+		const rendered = execComp.render(80).map(stripAnsi).join("\n");
+		const cmdOccurrences = rendered.split("$ echo hello-once").length - 1;
+		assert.equal(cmdOccurrences, 1, `Expected command once in ToolExecutionComponent, got:\n${rendered}`);
 	});
 
-	it("StreamDecoratorController is idempotent, preserves array identity, and restores original render on dispose", () => {
+	it("StreamDecoratorController decorates User, Assistant, and BashExecutionComponent idempotently and restores on dispose", () => {
 		const tui = new TuiMainScreen(new DummyTerminal());
 		const chat = new Container();
 		const userMsg = new UserMessageComponent("hello world", getMarkdownTheme(), 1);
+		const bashExec = new BashExecutionComponent("git status", tui, false, 1);
+		bashExec.appendOutput("On branch main");
+		bashExec.setComplete(0, false);
 		const assistantMsg = new AssistantMessageComponent(
 			{
 				role: "assistant",
@@ -247,10 +325,12 @@ describe("Components, interactions, and lifecycle restoration", () => {
 			1,
 		);
 		chat.addChild(userMsg);
+		chat.addChild(bashExec);
 		chat.addChild(assistantMsg);
 		tui.addChild(chat);
 
 		const origUser = userMsg.render(80);
+		const origBash = bashExec.render(80);
 		const origAssistant = assistantMsg.render(80);
 
 		const ctrl = new StreamDecoratorController(tui, () => darkTheme);
@@ -260,11 +340,16 @@ describe("Components, interactions, and lifecycle restoration", () => {
 		const decUser1 = userMsg.render(80);
 		const decUser2 = userMsg.render(80);
 		assert.equal(decUser1, decUser2, "Cache hit must preserve array identity");
-		assert.ok(stripAnsi(decUser1[0]).startsWith("┃"), "User message must only have single ┃ rail after double sync");
-		assert.ok(!stripAnsi(decUser1[0]).startsWith("┃┃"));
+		assert.ok(stripAnsi(decUser1[0]).startsWith("  ┃"), "User message must have 2-col outer margin + single ┃ rail");
+		assert.ok(!stripAnsi(decUser1[0]).includes("┃┃"));
+
+		const decBash = bashExec.render(80).map(stripAnsi);
+		assert.ok(decBash.some((l) => l.startsWith("  ┃")), "BashExecutionComponent must be framed as BlockTool");
+		assert.ok(!decBash.some((l) => /^─+$/.test(l.trim())), "DynamicBorder lines must be stripped");
 
 		ctrl.dispose();
 		assert.deepEqual(userMsg.render(80), origUser);
+		assert.deepEqual(bashExec.render(80), origBash);
 		assert.deepEqual(assistantMsg.render(80), origAssistant);
 	});
 

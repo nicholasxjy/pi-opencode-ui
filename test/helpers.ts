@@ -72,6 +72,8 @@ export function makeKeybindings(): CodingAgentKeybindingsManager {
 	};
 	return {
 		matches: (data: string, id: string) => {
+			if (id === "app.interrupt") return data === "\x1b";
+			if (id === "app.exit") return data === "\x04";
 			if (id in TUI_KEYBINDINGS) return base.matches(data, id as keyof typeof TUI_KEYBINDINGS);
 			return false;
 		},
